@@ -303,7 +303,11 @@ func (r *CharacterRepository) LoadBackupsByRecency(charID uint32) ([]SavedataBac
 
 // SaveBackup upserts a savedata snapshot into the rotating backup table.
 func (r *CharacterRepository) SaveBackup(charID uint32, slot int, data []byte) error {
-	_, err := r.db.Exec(`
+	return saveCharacterBackup(r.db, charID, slot, data)
+}
+
+func saveCharacterBackup(db sqlx.Execer, charID uint32, slot int, data []byte) error {
+	_, err := db.Exec(`
 		INSERT INTO savedata_backups (char_id, slot, savedata, saved_at)
 		VALUES ($1, $2, $3, now())
 		ON CONFLICT (char_id, slot) DO UPDATE SET savedata = $3, saved_at = now()
@@ -314,8 +318,12 @@ func (r *CharacterRepository) SaveBackup(charID uint32, slot int, data []byte) e
 // GetLastBackupTime returns the most recent backup timestamp for a character.
 // Returns the zero time if no backups exist.
 func (r *CharacterRepository) GetLastBackupTime(charID uint32) (time.Time, error) {
+	return lastCharacterBackup(r.db, charID)
+}
+
+func lastCharacterBackup(db sqlx.Queryer, charID uint32) (time.Time, error) {
 	var t sql.NullTime
-	err := r.db.QueryRow(
+	err := db.QueryRowx(
 		"SELECT MAX(saved_at) FROM savedata_backups WHERE char_id = $1", charID,
 	).Scan(&t)
 	if err != nil {
@@ -354,12 +362,7 @@ func (r *CharacterRepository) SaveCharacterDataAtomic(params SaveAtomicParams) e
 
 	// 3. Optional backup
 	if params.BackupData != nil {
-		if _, err := tx.Exec(
-			`INSERT INTO savedata_backups (char_id, slot, savedata, saved_at)
-			 VALUES ($1, $2, $3, now())
-			 ON CONFLICT (char_id, slot) DO UPDATE SET savedata = $3, saved_at = now()`,
-			params.CharID, params.BackupSlot, params.BackupData,
-		); err != nil {
+		if err := saveCharacterBackup(tx, params.CharID, params.BackupSlot, params.BackupData); err != nil {
 			return fmt.Errorf("save backup: %w", err)
 		}
 	}

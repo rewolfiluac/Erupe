@@ -184,6 +184,14 @@ func TestGetCourseStruct(t *testing.T) {
 	}
 }
 
+func TestGetCourseStructOverlappingHunterLife(t *testing.T) {
+	const hunterLife = 1 << 2
+	courses, rights := GetCourseStruct(hunterLife, []uint16{2})
+	if rights != hunterLife || len(courses) != 1 || courses[0].ID != 2 {
+		t.Fatalf("overlapping HL rights = %d, courses %v, want just Hunter Life", rights, courses)
+	}
+}
+
 func TestGetCourseStruct_NetcafeCourse(t *testing.T) {
 	// Course 26 (NetCafe) should add course 25
 	courses, _ := GetCourseStruct(1<<26, nil)

@@ -107,9 +107,14 @@ func GetCourseStruct(rights uint32, defaultCourses []uint16) ([]Course, uint32) 
 			rights -= course.Value()
 		}
 	}
+	unique := resp[:0]
 	rights = 0
 	for _, course := range resp {
-		rights += course.Value()
+		bit := course.Value()
+		if rights&bit == 0 {
+			unique = append(unique, course)
+			rights |= bit
+		}
 	}
-	return resp, rights
+	return unique, rights
 }

@@ -4,6 +4,9 @@ import (
 	"errors"
 	"testing"
 
+	"erupe-ce/common/mhfitem"
+	cfg "erupe-ce/config"
+
 	"github.com/jmoiron/sqlx"
 )
 
@@ -95,13 +98,26 @@ func TestRepoDistributionGetItems(t *testing.T) {
 	}
 }
 
+func claimTestDistribution(t *testing.T, repo *DistributionRepository, charID, distID uint32) error {
+	t.Helper()
+	userID, err := NewCharacterRepository(repo.db).GetUserID(charID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewDistributionService(repo, &cfg.Config{RealClientMode: cfg.ZZ})
+	return svc.Claim(DistributionClaim{UserID: userID, CharID: charID, DistributionID: distID, DistributionType: 1})
+}
+
 func TestRepoDistributionRecordAccepted(t *testing.T) {
 	repo, db, charID := setupDistributionRepo(t)
 
 	distID := createDistribution(t, db, &charID, 1, "Accept Test", "Test")
+	if _, err := db.Exec("INSERT INTO distribution_items (distribution_id, item_type, item_id, quantity) VALUES ($1, 7, 8142, 10)", distID); err != nil {
+		t.Fatal(err)
+	}
 
-	if err := repo.RecordAccepted(distID, charID); err != nil {
-		t.Fatalf("RecordAccepted failed: %v", err)
+	if err := claimTestDistribution(t, repo, charID, distID); err != nil {
+		t.Fatalf("Claim failed: %v", err)
 	}
 
 	// Verify accepted count in list
@@ -146,7 +162,7 @@ func TestRepoDistributionFiltersByType(t *testing.T) {
 	}
 }
 
-func TestRepoDistributionGetClaimableReturnsItems(t *testing.T) {
+func TestRepoDistributionClaimReturnsItems(t *testing.T) {
 	repo, db, charID := setupDistributionRepo(t)
 
 	distID := createDistribution(t, db, nil, 1, "HR Gift", "Has items")
@@ -154,36 +170,37 @@ func TestRepoDistributionGetClaimableReturnsItems(t *testing.T) {
 		t.Fatalf("Setup failed: %v", err)
 	}
 
-	dist, items, err := repo.GetClaimable(distID, charID, 1)
+	if err := claimTestDistribution(t, repo, charID, distID); err != nil {
+		t.Fatal(err)
+	}
+	data, err := NewHouseRepository(db).GetWarehouseItemData(charID, giftBoxIndex)
 	if err != nil {
-		t.Fatalf("GetClaimable failed: %v", err)
+		t.Fatal(err)
 	}
-	if dist.ID != distID {
-		t.Errorf("distribution ID = %d, want %d", dist.ID, distID)
-	}
-	if len(items) != 1 || items[0].ItemType != 7 || items[0].ItemID != 8142 || items[0].Quantity != 10 {
-		t.Fatalf("items = %+v, want one item_type=7 item_id=8142 quantity=10", items)
+	items, err := decodeWarehouse(data, mhfitem.ReadWarehouseItem)
+	if err != nil || len(items) != 1 || items[0].Item.ItemID != 8142 || items[0].Quantity != 10 {
+		t.Fatalf("items = %+v, err = %v, want one item_id=8142 quantity=10", items, err)
 	}
 }
 
-func TestRepoDistributionGetClaimableRejectsAccepted(t *testing.T) {
+func TestRepoDistributionClaimRejectsAccepted(t *testing.T) {
 	repo, db, charID := setupDistributionRepo(t)
 
 	distID := createDistribution(t, db, nil, 1, "Once", "Has items")
 	if _, err := db.Exec("INSERT INTO distribution_items (distribution_id, item_type, item_id, quantity) VALUES ($1, 7, 8142, 10)", distID); err != nil {
 		t.Fatalf("Setup failed: %v", err)
 	}
-	if err := repo.RecordAccepted(distID, charID); err != nil {
-		t.Fatalf("RecordAccepted failed: %v", err)
+	if err := claimTestDistribution(t, repo, charID, distID); err != nil {
+		t.Fatalf("Claim failed: %v", err)
 	}
 
-	_, _, err := repo.GetClaimable(distID, charID, 1)
+	err := claimTestDistribution(t, repo, charID, distID)
 	if !errors.Is(err, errDistributionNotClaimable) {
-		t.Fatalf("GetClaimable error = %v, want errDistributionNotClaimable", err)
+		t.Fatalf("Claim error = %v, want errDistributionNotClaimable", err)
 	}
 }
 
-func TestRepoDistributionGetClaimableRejectsWrongCharacter(t *testing.T) {
+func TestRepoDistributionClaimRejectsWrongCharacter(t *testing.T) {
 	repo, db, charID := setupDistributionRepo(t)
 
 	otherCharID := charID + 1000
@@ -192,19 +209,19 @@ func TestRepoDistributionGetClaimableRejectsWrongCharacter(t *testing.T) {
 		t.Fatalf("Setup failed: %v", err)
 	}
 
-	_, _, err := repo.GetClaimable(distID, charID, 1)
+	err := claimTestDistribution(t, repo, charID, distID)
 	if !errors.Is(err, errDistributionNotClaimable) {
-		t.Fatalf("GetClaimable error = %v, want errDistributionNotClaimable", err)
+		t.Fatalf("Claim error = %v, want errDistributionNotClaimable", err)
 	}
 }
 
-func TestRepoDistributionGetClaimableRequiresItems(t *testing.T) {
+func TestRepoDistributionClaimRequiresItems(t *testing.T) {
 	repo, db, charID := setupDistributionRepo(t)
 
 	distID := createDistribution(t, db, nil, 1, "Empty", "No items")
 
-	_, _, err := repo.GetClaimable(distID, charID, 1)
+	err := claimTestDistribution(t, repo, charID, distID)
 	if !errors.Is(err, errDistributionNotClaimable) {
-		t.Fatalf("GetClaimable error = %v, want errDistributionNotClaimable", err)
+		t.Fatalf("Claim error = %v, want errDistributionNotClaimable", err)
 	}
 }

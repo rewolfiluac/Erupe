@@ -269,7 +269,8 @@ Multiple channel servers can run simultaneously, organized by world types: Newbi
 Erupe uses an embedded auto-migrating schema system. Migrations in [server/migrations/sql/](./server/migrations/sql/) are applied automatically on startup — no manual SQL steps needed.
 
 - **Migrations**: Numbered SQL files (`0001_init.sql`, `0002_*.sql`, ...) tracked in a `schema_version` table
-- **Seed Data**: Demo templates for shops, distributions, events, and gacha in [server/migrations/seed/](./server/migrations/seed/) — applied automatically on fresh databases
+- [Rank rewards](./docs/progression-rewards.md) are installed by migration 0030 on both new and existing databases.
+- [Seed data](./server/migrations/seed/) provides demo templates for shops, events and gacha on fresh databases.
 
 ## Development
 

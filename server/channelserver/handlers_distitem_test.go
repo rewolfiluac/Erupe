@@ -24,34 +24,41 @@ type mockDistRepo struct {
 	recordedDist  uint32
 	recordedChar  uint32
 	recordErr     error
+	offer         distributionOffer
+	box           warehouseBox
 }
 
 func (m *mockDistRepo) List(_ uint32, _ uint8) ([]Distribution, error) {
 	return m.distributions, m.listErr
 }
 
-func (m *mockDistRepo) GetClaimable(distID, _ uint32, _ uint8) (Distribution, []DistributionItem, error) {
+func (m *mockDistRepo) Claim(req DistributionClaim, prepare func(distributionOffer) (distributionGrant, error)) error {
 	if m.itemsErr != nil {
-		return Distribution{}, nil, m.itemsErr
+		return m.itemsErr
 	}
-	items := m.items[distID]
-	dist := Distribution{
-		ID:              distID,
-		TimesAcceptable: 1,
-		TimesAccepted:   0,
-		MinHR:           -1,
-		MaxHR:           -1,
-		MinSR:           -1,
-		MaxSR:           -1,
-		MinGR:           -1,
-		MaxGR:           -1,
+	offer := m.offer
+	offer.items = m.items[req.DistributionID]
+	offer.distribution = Distribution{
+		ID: req.DistributionID, TimesAcceptable: 1,
+		MinHR: -1, MaxHR: -1, MinSR: -1, MaxSR: -1, MinGR: -1, MaxGR: -1,
 	}
-	if m.claimableDist != nil {
-		if configured, ok := m.claimableDist[distID]; ok {
-			dist = configured
-		}
+	if configured, ok := m.claimableDist[req.DistributionID]; ok {
+		offer.distribution = configured
 	}
-	return dist, items, nil
+	grant, err := prepare(offer)
+	if err != nil {
+		return err
+	}
+	box := m.box
+	if err := grant.addGifts(&box); err != nil {
+		return err
+	}
+	if m.recordErr != nil {
+		return m.recordErr
+	}
+	m.box = box
+	m.recordedDist, m.recordedChar = req.DistributionID, req.CharID
+	return nil
 }
 
 func (m *mockDistRepo) GetItems(distID uint32) ([]DistributionItem, error) {
@@ -62,12 +69,6 @@ func (m *mockDistRepo) GetItems(distID uint32) ([]DistributionItem, error) {
 		return m.items[distID], nil
 	}
 	return nil, nil
-}
-
-func (m *mockDistRepo) RecordAccepted(distID, charID uint32) error {
-	m.recordedDist = distID
-	m.recordedChar = charID
-	return m.recordErr
 }
 
 func (m *mockDistRepo) GetDescription(_ uint32) (string, error) {
@@ -200,10 +201,18 @@ func TestHandleMsgMhfApplyDistItem_WithItems(t *testing.T) {
 	}
 }
 
-func TestHandleMsgMhfAcquireDistItem_ZeroID(t *testing.T) {
+func newMockClaimSession(repo *mockDistRepo) *Session {
 	server := createMockServer()
-	server.distRepo = &mockDistRepo{}
-	session := createMockSession(1, server)
+	server.distRepo = repo
+	server.distService = NewDistributionService(repo, server.erupeConfig)
+	session := createMockSession(42, server)
+	session.userID = 9
+	return session
+}
+
+func TestHandleMsgMhfAcquireDistItem_ZeroID(t *testing.T) {
+	distRepo := &mockDistRepo{}
+	session := newMockClaimSession(distRepo)
 
 	pkt := &mhfpacket.MsgMhfAcquireDistItem{
 		AckHandle:      100,
@@ -213,8 +222,8 @@ func TestHandleMsgMhfAcquireDistItem_ZeroID(t *testing.T) {
 
 	select {
 	case p := <-session.sendPackets:
-		if len(p.data) == 0 {
-			t.Fatal("Should respond")
+		if parseSimpleAckError(t, p.data) != 1 {
+			t.Fatal("zero ID claim succeeded")
 		}
 	default:
 		t.Fatal("No response queued")
@@ -222,17 +231,12 @@ func TestHandleMsgMhfAcquireDistItem_ZeroID(t *testing.T) {
 }
 
 func TestHandleMsgMhfAcquireDistItem_RecordAccepted(t *testing.T) {
-	server := createMockServer()
 	distRepo := &mockDistRepo{
 		items: map[uint32][]DistributionItem{
 			5: {{ItemType: 7, ItemID: 100, Quantity: 5}},
 		},
 	}
-	server.distRepo = distRepo
-	server.charRepo = newMockCharacterRepo()
-	server.houseRepo = newMockHouseRepoForItems()
-	session := createMockSession(1, server)
-	session.charID = 42
+	session := newMockClaimSession(distRepo)
 
 	pkt := &mhfpacket.MsgMhfAcquireDistItem{
 		AckHandle:      100,
@@ -258,18 +262,12 @@ func TestHandleMsgMhfAcquireDistItem_RecordAccepted(t *testing.T) {
 }
 
 func TestHandleMsgMhfAcquireDistItem_ItemRewardGiftBox(t *testing.T) {
-	server := createMockServer()
 	distRepo := &mockDistRepo{
 		items: map[uint32][]DistributionItem{
 			5: {{ItemType: 7, ItemID: 2210, Quantity: 10}},
 		},
 	}
-	houseRepo := newMockHouseRepoForItems()
-	server.distRepo = distRepo
-	server.charRepo = newMockCharacterRepo()
-	server.houseRepo = houseRepo
-	session := createMockSession(1, server)
-	session.charID = 42
+	session := newMockClaimSession(distRepo)
 
 	pkt := &mhfpacket.MsgMhfAcquireDistItem{
 		AckHandle:        100,
@@ -278,7 +276,7 @@ func TestHandleMsgMhfAcquireDistItem_ItemRewardGiftBox(t *testing.T) {
 	}
 	handleMsgMhfAcquireDistItem(session, pkt)
 
-	giftBox := houseRepo.setData[10]
+	giftBox := distRepo.box.items
 	if len(giftBox) == 0 {
 		t.Fatal("gift box was not updated")
 	}
@@ -308,7 +306,6 @@ func TestHandleMsgMhfAcquireDistItem_ItemRewardGiftBox(t *testing.T) {
 }
 
 func TestHandleMsgMhfAcquireDistItem_RankGateFailsWithoutGrant(t *testing.T) {
-	server := createMockServer()
 	distRepo := &mockDistRepo{
 		items: map[uint32][]DistributionItem{
 			5: {{ItemType: 7, ItemID: 2210, Quantity: 10}},
@@ -326,14 +323,8 @@ func TestHandleMsgMhfAcquireDistItem_RankGateFailsWithoutGrant(t *testing.T) {
 			},
 		},
 	}
-	charRepo := newMockCharacterRepo()
-	charRepo.ints["hr"] = 4
-	houseRepo := newMockHouseRepoForItems()
-	server.distRepo = distRepo
-	server.charRepo = charRepo
-	server.houseRepo = houseRepo
-	session := createMockSession(1, server)
-	session.charID = 42
+	distRepo.offer.hr = 4
+	session := newMockClaimSession(distRepo)
 
 	pkt := &mhfpacket.MsgMhfAcquireDistItem{
 		AckHandle:        100,
@@ -345,7 +336,7 @@ func TestHandleMsgMhfAcquireDistItem_RankGateFailsWithoutGrant(t *testing.T) {
 	if distRepo.recordedDist != 0 || distRepo.recordedChar != 0 {
 		t.Errorf("accepted record = (%d, %d), want none", distRepo.recordedDist, distRepo.recordedChar)
 	}
-	if len(houseRepo.setData[10]) != 0 {
+	if len(distRepo.box.items) != 0 {
 		t.Fatal("gift box should not be updated")
 	}
 	select {
@@ -359,16 +350,12 @@ func TestHandleMsgMhfAcquireDistItem_RankGateFailsWithoutGrant(t *testing.T) {
 }
 
 func TestHandleMsgMhfAcquireDistItem_UnsupportedRewardFailsWithoutRecord(t *testing.T) {
-	server := createMockServer()
 	distRepo := &mockDistRepo{
 		items: map[uint32][]DistributionItem{
-			5: {{ItemType: 99, Quantity: 1}},
+			5: {{ItemType: 7, ItemID: 100, Quantity: 1}, {ItemType: 99, Quantity: 1}},
 		},
 	}
-	server.distRepo = distRepo
-	server.charRepo = newMockCharacterRepo()
-	session := createMockSession(1, server)
-	session.charID = 42
+	session := newMockClaimSession(distRepo)
 
 	pkt := &mhfpacket.MsgMhfAcquireDistItem{
 		AckHandle:        100,
@@ -377,8 +364,8 @@ func TestHandleMsgMhfAcquireDistItem_UnsupportedRewardFailsWithoutRecord(t *test
 	}
 	handleMsgMhfAcquireDistItem(session, pkt)
 
-	if distRepo.recordedDist != 0 || distRepo.recordedChar != 0 {
-		t.Errorf("accepted record = (%d, %d), want none", distRepo.recordedDist, distRepo.recordedChar)
+	if distRepo.recordedDist != 0 || distRepo.recordedChar != 0 || len(distRepo.box.items) > 0 {
+		t.Fatal("invalid mixed reward was partially granted")
 	}
 	select {
 	case p := <-session.sendPackets:
@@ -391,16 +378,13 @@ func TestHandleMsgMhfAcquireDistItem_UnsupportedRewardFailsWithoutRecord(t *test
 }
 
 func TestHandleMsgMhfAcquireDistItem_RecordError(t *testing.T) {
-	server := createMockServer()
-	server.distRepo = &mockDistRepo{
+	distRepo := &mockDistRepo{
 		items: map[uint32][]DistributionItem{
 			5: {{ItemType: 7, ItemID: 100, Quantity: 5}},
 		},
 		recordErr: errors.New("db error"),
 	}
-	server.charRepo = newMockCharacterRepo()
-	server.houseRepo = newMockHouseRepoForItems()
-	session := createMockSession(1, server)
+	session := newMockClaimSession(distRepo)
 
 	pkt := &mhfpacket.MsgMhfAcquireDistItem{
 		AckHandle:      100,

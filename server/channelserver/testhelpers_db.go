@@ -341,6 +341,7 @@ func SetTestDB(s *Server, db *sqlx.DB) {
 	s.mailRepo = NewMailRepository(db)
 	s.stampRepo = NewStampRepository(db)
 	s.distRepo = NewDistributionRepository(db)
+	s.distService = NewDistributionService(s.distRepo, s.erupeConfig)
 	s.sessionRepo = NewSessionRepository(db)
 	s.eventRepo = NewEventRepository(db)
 	s.achievementRepo = NewAchievementRepository(db)

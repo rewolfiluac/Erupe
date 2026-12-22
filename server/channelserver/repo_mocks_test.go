@@ -764,6 +764,18 @@ func (m *mockHouseRepoForItems) SetWarehouseItemData(_ uint32, index uint8, data
 
 func (m *mockHouseRepoForItems) InitializeWarehouse(_ uint32) error { return nil }
 
+func (m *mockHouseRepoForItems) UpdateWarehouseBox(_ uint32, index uint8, update func(*warehouseBox) error) error {
+	box := warehouseBox{items: m.warehouseItems[index]}
+	if err := update(&box); err != nil {
+		return err
+	}
+	if m.setErr != nil {
+		return m.setErr
+	}
+	m.setData[index] = box.items
+	return nil
+}
+
 // Stub all other HouseRepo methods.
 func (m *mockHouseRepoForItems) UpdateInterior(_ uint32, _ []byte) error { return nil }
 func (m *mockHouseRepoForItems) GetHouseByCharID(_ uint32) (HouseData, error) {

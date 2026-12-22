@@ -1,6 +1,7 @@
 package channelserver
 
 import (
+	"database/sql"
 	"fmt"
 
 	"github.com/jmoiron/sqlx"
@@ -96,13 +97,55 @@ func (r *HouseRepository) UpdateMission(charID uint32, data []byte) error {
 
 // Warehouse methods
 
+const initializeWarehouseSQL = `INSERT INTO warehouse (character_id) VALUES ($1) ON CONFLICT (character_id) DO NOTHING`
+
 // InitializeWarehouse ensures a warehouse row exists for the character.
 func (r *HouseRepository) InitializeWarehouse(charID uint32) error {
-	var t int
-	err := r.db.QueryRow(`SELECT character_id FROM warehouse WHERE character_id=$1`, charID).Scan(&t)
+	_, err := r.db.Exec(initializeWarehouseSQL, charID)
+	return err
+}
+
+func (r *HouseRepository) UpdateWarehouseBox(charID uint32, index uint8, update func(*warehouseBox) error) error {
+	tx, err := r.db.Beginx()
 	if err != nil {
-		_, err = r.db.Exec(`INSERT INTO warehouse (character_id) VALUES ($1)`, charID)
 		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := updateWarehouseBox(tx, charID, index, update); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func updateWarehouseBox(tx *sqlx.Tx, charID uint32, index uint8, update func(*warehouseBox) error) error {
+	if index > giftBoxIndex {
+		return fmt.Errorf("invalid warehouse index: %d", index)
+	}
+	if _, err := tx.Exec(initializeWarehouseSQL, charID); err != nil {
+		return err
+	}
+	var box warehouseBox
+	load := fmt.Sprintf("SELECT item%[1]d, equip%[1]d FROM warehouse WHERE character_id=$1 FOR UPDATE", index)
+	if err := tx.QueryRow(load, charID).Scan(&box.items, &box.equipment); err != nil {
+		return err
+	}
+	if err := update(&box); err != nil {
+		return err
+	}
+	save := fmt.Sprintf("UPDATE warehouse SET item%[1]d=$1, equip%[1]d=$2 WHERE character_id=$3", index)
+	return requireOneRow(tx.Exec(save, box.items, box.equipment, charID))
+}
+
+func requireOneRow(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("expected one affected row, got %d", n)
 	}
 	return nil
 }
@@ -168,8 +211,7 @@ func (r *HouseRepository) GetWarehouseItemData(charID uint32, index uint8) ([]by
 
 // SetWarehouseItemData saves raw serialized item data for a warehouse box.
 func (r *HouseRepository) SetWarehouseItemData(charID uint32, index uint8, data []byte) error {
-	_, err := r.db.Exec(fmt.Sprintf(`UPDATE warehouse SET item%d=$1 WHERE character_id=$2`, index), data, charID)
-	return err
+	return requireOneRow(r.db.Exec(fmt.Sprintf(`UPDATE warehouse SET item%d=$1 WHERE character_id=$2`, index), data, charID))
 }
 
 // GetWarehouseEquipData returns raw serialized equipment data for a warehouse box.
@@ -181,8 +223,7 @@ func (r *HouseRepository) GetWarehouseEquipData(charID uint32, index uint8) ([]b
 
 // SetWarehouseEquipData saves raw serialized equipment data for a warehouse box.
 func (r *HouseRepository) SetWarehouseEquipData(charID uint32, index uint8, data []byte) error {
-	_, err := r.db.Exec(fmt.Sprintf(`UPDATE warehouse SET equip%d=$1 WHERE character_id=$2`, index), data, charID)
-	return err
+	return requireOneRow(r.db.Exec(fmt.Sprintf(`UPDATE warehouse SET equip%d=$1 WHERE character_id=$2`, index), data, charID))
 }
 
 // Title methods

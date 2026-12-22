@@ -77,6 +77,7 @@ type Server struct {
 	scenarioRepo       ScenarioRepo
 	mercenaryRepo      MercenaryRepo
 	tournamentRepo     TournamentRepo
+	distService        *DistributionService
 	mailService        *MailService
 	guildService       *GuildService
 	achievementService *AchievementService
@@ -160,6 +161,7 @@ func NewServer(config *Config) *Server {
 	s.mailRepo = NewMailRepository(config.DB)
 	s.stampRepo = NewStampRepository(config.DB)
 	s.distRepo = NewDistributionRepository(config.DB)
+	s.distService = NewDistributionService(s.distRepo, s.erupeConfig)
 	s.sessionRepo = NewSessionRepository(config.DB)
 	s.eventRepo = NewEventRepository(config.DB)
 	s.achievementRepo = NewAchievementRepository(config.DB)

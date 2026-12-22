@@ -1,16 +1,17 @@
 package channelserver
 
 import (
+	"io"
+	"time"
+
 	"erupe-ce/common/byteframe"
 	"erupe-ce/common/mhfitem"
 	ps "erupe-ce/common/pascalstring"
 	"erupe-ce/common/stringsupport"
-	"erupe-ce/common/token"
 	cfg "erupe-ce/config"
 	"erupe-ce/network/mhfpacket"
+
 	"go.uber.org/zap"
-	"io"
-	"time"
 )
 
 func handleMsgMhfUpdateInterior(s *Session, p mhfpacket.MHFPacket) {
@@ -412,175 +413,87 @@ func handleMsgMhfOperateWarehouse(s *Session, p mhfpacket.MHFPacket) {
 }
 
 func addWarehouseItem(s *Session, item mhfitem.MHFItemStack) {
-	if err := addWarehouseItemErr(s, item); err != nil {
+	err := s.server.houseRepo.UpdateWarehouseBox(s.charID, giftBoxIndex, func(box *warehouseBox) error {
+		return box.addItems([]mhfitem.MHFItemStack{item})
+	})
+	if err != nil {
 		s.logger.Error("Failed to update warehouse gift box", zap.Error(err))
 	}
 }
 
-func addWarehouseItemErr(s *Session, item mhfitem.MHFItemStack) error {
-	giftBox := warehouseGetItems(s, 10)
-	item.WarehouseID = token.RNG.Uint32()
-	giftBox = append(giftBox, item)
-	if err := s.server.houseRepo.SetWarehouseItemData(s.charID, 10, mhfitem.SerializeWarehouseItems(giftBox)); err != nil {
-		return err
-	}
-	return nil
-}
-
-func addWarehouseEquipmentErr(s *Session, equipment mhfitem.MHFEquipment) error {
-	giftBox := warehouseGetEquipment(s, 10)
-	equipment.WarehouseID = token.RNG.Uint32()
-	giftBox = append(giftBox, equipment)
-	if err := s.server.houseRepo.SetWarehouseEquipData(s.charID, 10, mhfitem.SerializeWarehouseEquipment(giftBox, s.server.erupeConfig.RealClientMode)); err != nil {
-		return err
-	}
-	return nil
-}
-
-func warehouseGetItems(s *Session, index uint8) []mhfitem.MHFItemStack {
-	initializeWarehouse(s)
-	var items []mhfitem.MHFItemStack
-	if index > 10 {
-		return items
-	}
-	data, err := s.server.houseRepo.GetWarehouseItemData(s.charID, index)
-	if err != nil {
-		s.logger.Warn("Failed to load warehouse item data", zap.Error(err))
-	}
-	if len(data) > 0 {
-		box := byteframe.NewByteFrameFromBytes(data)
-		numStacks := box.ReadUint16()
-		box.ReadUint16() // Unused
-		for i := 0; i < int(numStacks); i++ {
-			items = append(items, mhfitem.ReadWarehouseItem(box))
-		}
-	}
-	return items
-}
-
-func warehouseGetEquipment(s *Session, index uint8) []mhfitem.MHFEquipment {
-	var equipment []mhfitem.MHFEquipment
-	if index > 10 {
-		return equipment
-	}
-	data, err := s.server.houseRepo.GetWarehouseEquipData(s.charID, index)
-	if err != nil {
-		s.logger.Warn("Failed to load warehouse equipment data", zap.Error(err))
-	}
-	if len(data) > 0 {
-		box := byteframe.NewByteFrameFromBytes(data)
-		numStacks := box.ReadUint16()
-		box.ReadUint16() // Unused
-		for i := 0; i < int(numStacks); i++ {
-			equipment = append(equipment, mhfitem.ReadWarehouseEquipment(box, s.server.erupeConfig.RealClientMode))
-		}
-	}
-	return equipment
-}
-
 func handleMsgMhfEnumerateWarehouse(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfEnumerateWarehouse)
-	bf := byteframe.NewByteFrame()
-	switch pkt.BoxType {
-	case 0:
-		items := warehouseGetItems(s, pkt.BoxIndex)
-		bf.WriteBytes(mhfitem.SerializeWarehouseItems(items))
-	case 1:
-		equipment := warehouseGetEquipment(s, pkt.BoxIndex)
-		bf.WriteBytes(mhfitem.SerializeWarehouseEquipment(equipment, s.server.erupeConfig.RealClientMode))
-	}
-	if bf.Index() > 0 {
-		doAckBufSucceed(s, pkt.AckHandle, bf.Data())
-	} else {
+	if pkt.BoxIndex > giftBoxIndex || pkt.BoxType > 1 {
 		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
+	data, err := warehouseContents(s, pkt)
+	if err != nil {
+		s.logger.Warn("Failed to load warehouse", zap.Error(err))
+		doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
+		return
+	}
+	doAckBufSucceed(s, pkt.AckHandle, data)
+}
+
+func warehouseContents(s *Session, pkt *mhfpacket.MsgMhfEnumerateWarehouse) ([]byte, error) {
+	repo := s.server.houseRepo
+	if err := repo.InitializeWarehouse(s.charID); err != nil {
+		return nil, err
+	}
+	if pkt.BoxType == 0 {
+		data, err := repo.GetWarehouseItemData(s.charID, pkt.BoxIndex)
+		if err != nil {
+			return nil, err
+		}
+		items, err := decodeWarehouse(data, mhfitem.ReadWarehouseItem)
+		if err != nil {
+			return nil, err
+		}
+		return mhfitem.SerializeWarehouseItems(items), nil
+	}
+	mode := s.server.erupeConfig.RealClientMode
+	data, err := repo.GetWarehouseEquipData(s.charID, pkt.BoxIndex)
+	if err != nil {
+		return nil, err
+	}
+	equipment, err := decodeEquipment(data, mode)
+	if err != nil {
+		return nil, err
+	}
+	return mhfitem.SerializeWarehouseEquipment(equipment, mode), nil
 }
 
 func handleMsgMhfUpdateWarehouse(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfUpdateWarehouse)
-	if pkt.BoxIndex > 10 {
+	if pkt.BoxIndex > giftBoxIndex || pkt.BoxType > 1 {
 		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
 	saveStart := time.Now()
 
-	var err error
 	var boxTypeName string
 	var dataSize int
-
-	switch pkt.BoxType {
-	case 0:
-		boxTypeName = "items"
-		newStacks := mhfitem.DiffItemStacks(warehouseGetItems(s, pkt.BoxIndex), pkt.UpdatedItems)
-		serialized := mhfitem.SerializeWarehouseItems(newStacks)
-		dataSize = len(serialized)
-
-		s.logger.Debug("Warehouse save request",
-			zap.Uint32("charID", s.charID),
-			zap.String("box_type", boxTypeName),
-			zap.Uint8("box_index", pkt.BoxIndex),
-			zap.Int("item_count", len(pkt.UpdatedItems)),
-			zap.Int("data_size", dataSize),
-		)
-
-		err = s.server.houseRepo.SetWarehouseItemData(s.charID, pkt.BoxIndex, serialized)
-		if err != nil {
-			s.logger.Error("Failed to update warehouse items",
-				zap.Error(err),
-				zap.Uint32("charID", s.charID),
-				zap.Uint8("box_index", pkt.BoxIndex),
-			)
-			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
-			return
+	err := s.server.houseRepo.UpdateWarehouseBox(s.charID, pkt.BoxIndex, func(box *warehouseBox) error {
+		if pkt.BoxType == 0 {
+			boxTypeName = "items"
+			err := box.updateItems(pkt.UpdatedItems)
+			dataSize = len(box.items)
+			return err
 		}
-	case 1:
 		boxTypeName = "equipment"
-		var fEquip []mhfitem.MHFEquipment
-		oEquips := warehouseGetEquipment(s, pkt.BoxIndex)
-		for _, uEquip := range pkt.UpdatedEquipment {
-			exists := false
-			for i := range oEquips {
-				if oEquips[i].WarehouseID == uEquip.WarehouseID {
-					exists = true
-					// Will set removed items to 0
-					oEquips[i].ItemID = uEquip.ItemID
-					break
-				}
-			}
-			if !exists {
-				uEquip.WarehouseID = token.RNG.Uint32()
-				fEquip = append(fEquip, uEquip)
-			}
-		}
-		for _, oEquip := range oEquips {
-			if oEquip.ItemID > 0 {
-				fEquip = append(fEquip, oEquip)
-			}
-		}
-
-		serialized := mhfitem.SerializeWarehouseEquipment(fEquip, s.server.erupeConfig.RealClientMode)
-		dataSize = len(serialized)
-
-		s.logger.Debug("Warehouse save request",
+		err := box.updateEquipment(pkt.UpdatedEquipment, s.server.erupeConfig.RealClientMode)
+		dataSize = len(box.equipment)
+		return err
+	})
+	if err != nil {
+		s.logger.Error("Failed to update warehouse", zap.Error(err),
 			zap.Uint32("charID", s.charID),
-			zap.String("box_type", boxTypeName),
 			zap.Uint8("box_index", pkt.BoxIndex),
-			zap.Int("equip_count", len(pkt.UpdatedEquipment)),
-			zap.Int("data_size", dataSize),
 		)
-
-		err = s.server.houseRepo.SetWarehouseEquipData(s.charID, pkt.BoxIndex, serialized)
-		if err != nil {
-			s.logger.Error("Failed to update warehouse equipment",
-				zap.Error(err),
-				zap.Uint32("charID", s.charID),
-				zap.Uint8("box_index", pkt.BoxIndex),
-			)
-			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
-			return
-		}
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
-
 	saveDuration := time.Since(saveStart)
 	s.logger.Info("Warehouse saved successfully",
 		zap.Uint32("charID", s.charID),

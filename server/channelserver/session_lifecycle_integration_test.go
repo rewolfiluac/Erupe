@@ -589,6 +589,7 @@ func createTestServerWithDB(t *testing.T, db *sqlx.DB) *Server {
 	server.mailRepo = NewMailRepository(db)
 	server.stampRepo = NewStampRepository(db)
 	server.distRepo = NewDistributionRepository(db)
+	server.distService = NewDistributionService(server.distRepo, server.erupeConfig)
 	server.sessionRepo = NewSessionRepository(db)
 
 	return server

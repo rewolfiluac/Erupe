@@ -55,7 +55,6 @@ BEGIN
         WHERE id = dist_id;
 
         DELETE FROM distribution_items WHERE distribution_id = dist_id;
-        DELETE FROM distributions_accepted WHERE distribution_id = dist_id;
     END IF;
 
     INSERT INTO distribution_items (distribution_id, item_type, item_id, quantity) VALUES

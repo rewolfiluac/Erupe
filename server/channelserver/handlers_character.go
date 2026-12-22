@@ -232,6 +232,10 @@ func shouldBackup(s *Session, charID uint32) (int, bool) {
 		return 0, false
 	}
 
+	return nextBackupSlot(lastBackup)
+}
+
+func nextBackupSlot(lastBackup time.Time) (int, bool) {
 	if time.Since(lastBackup) < saveBackupInterval {
 		return 0, false
 	}
