@@ -2,6 +2,7 @@ package channelserver
 
 import (
 	"erupe-ce/common/byteframe"
+	"erupe-ce/common/mhfcourse"
 	"erupe-ce/common/mhfitem"
 	cfg "erupe-ce/config"
 	"erupe-ce/network/mhfpacket"
@@ -91,145 +92,147 @@ func handleMsgMhfGetCogInfo(s *Session, p mhfpacket.MHFPacket) {
 	doAckBufFail(s, pkt.AckHandle, nil)
 }
 
+func hasStampCourse(s *Session, kind string) bool {
+	if kind != "hl" && kind != "ex" {
+		return false
+	}
+	return mhfcourse.CourseExists(30, s.courses) || mhfcourse.CourseExists(26, s.courses) || mhfcourse.CourseExists(9, s.courses) ||
+		(kind == "hl" && mhfcourse.CourseExists(2, s.courses)) || (kind == "ex" && mhfcourse.CourseExists(3, s.courses))
+}
+
 func handleMsgMhfCheckWeeklyStamp(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfCheckWeeklyStamp)
-	if pkt.StampType != "hl" && pkt.StampType != "ex" {
+	if !hasStampCourse(s, pkt.StampType) {
 		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 14))
 		return
 	}
-	var total, redeemed, updated uint16
-	lastCheck, err := s.server.stampRepo.GetChecked(s.charID, pkt.StampType)
+	total, redeemed, updated, err := s.server.stampRepo.CheckWeekly(s.charID, pkt.StampType)
 	if err != nil {
-		lastCheck = TimeAdjusted()
-		if err := s.server.stampRepo.Init(s.charID, TimeAdjusted()); err != nil {
-			s.logger.Error("Failed to insert stamps record", zap.Error(err))
-		}
-	} else {
-		if err := s.server.stampRepo.SetChecked(s.charID, pkt.StampType, TimeAdjusted()); err != nil {
-			s.logger.Error("Failed to update stamp check time", zap.Error(err))
-		}
-	}
-
-	if lastCheck.Before(TimeWeekStart()) {
-		if err := s.server.stampRepo.IncrementTotal(s.charID, pkt.StampType); err != nil {
-			s.logger.Error("Failed to increment stamp total", zap.Error(err))
-		}
-		updated = 1
-	}
-
-	total, redeemed, err = s.server.stampRepo.GetTotals(s.charID, pkt.StampType)
-	if err != nil {
-		s.logger.Warn("Failed to get stamp totals", zap.Error(err))
+		s.logger.Warn("Failed to check weekly stamp", zap.Error(err))
+		doAckBufFail(s, pkt.AckHandle, nil)
+		return
 	}
 	bf := byteframe.NewByteFrame()
 	bf.WriteUint16(total)
 	bf.WriteUint16(redeemed)
-	bf.WriteUint16(updated)
+	if updated {
+		bf.WriteUint16(1)
+	} else {
+		bf.WriteUint16(0)
+	}
 	bf.WriteUint16(0)
 	bf.WriteUint16(0)
 	bf.WriteUint32(uint32(TimeWeekStart().Unix()))
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
+}
+
+func stampTicket(kind string, yearly bool) mhfitem.MHFItemStack {
+	if yearly {
+		return mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: 2210}, Quantity: 1}
+	}
+	if kind == "hl" {
+		return mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: 1630}, Quantity: 5}
+	}
+	return mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: 1631}, Quantity: 5}
 }
 
 func handleMsgMhfExchangeWeeklyStamp(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfExchangeWeeklyStamp)
-	if pkt.StampType != "hl" && pkt.StampType != "ex" {
-		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 12))
+	yearly := pkt.ExchangeType == 10
+	if !hasStampCourse(s, pkt.StampType) || (yearly && !hasStampCourse(s, "hl")) {
+		doAckBufFail(s, pkt.AckHandle, nil)
 		return
 	}
 	var total, redeemed uint16
 	var err error
-	var tktStack mhfitem.MHFItemStack
-	if pkt.ExchangeType == 10 { // Yearly Sub Ex
-		if total, redeemed, err = s.server.stampRepo.ExchangeYearly(s.charID); err != nil {
-			s.logger.Error("Failed to update yearly stamp exchange", zap.Error(err))
-			doAckBufFail(s, pkt.AckHandle, nil)
-			return
-		}
-		tktStack = mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: 2210}, Quantity: 1}
+	if yearly {
+		total, redeemed, err = s.server.stampRepo.ExchangeYearly(s.charID)
 	} else {
-		if total, redeemed, err = s.server.stampRepo.Exchange(s.charID, pkt.StampType); err != nil {
-			s.logger.Error("Failed to update stamp redemption", zap.Error(err))
-			doAckBufFail(s, pkt.AckHandle, nil)
-			return
-		}
-		if pkt.StampType == "hl" {
-			tktStack = mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: 1630}, Quantity: 5}
-		} else {
-			tktStack = mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: 1631}, Quantity: 5}
-		}
+		total, redeemed, err = s.server.stampRepo.Exchange(s.charID, pkt.StampType)
 	}
-	addWarehouseItem(s, tktStack)
+	if err != nil {
+		doAckBufFail(s, pkt.AckHandle, nil)
+		return
+	}
+	ticket := stampTicket(pkt.StampType, yearly)
 	bf := byteframe.NewByteFrame()
 	bf.WriteUint16(total)
 	bf.WriteUint16(redeemed)
 	bf.WriteUint16(0)
-	bf.WriteUint16(tktStack.Item.ItemID)
-	bf.WriteUint16(tktStack.Quantity)
+	bf.WriteUint16(ticket.Item.ItemID)
+	bf.WriteUint16(ticket.Quantity)
 	bf.WriteUint32(uint32(TimeWeekStart().Unix()))
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 
-func handleMsgMhfStampcardStamp(s *Session, p mhfpacket.MHFPacket) {
-	pkt := p.(*mhfpacket.MsgMhfStampcardStamp)
+type stampcardResult struct {
+	hr, gr, stamps, tier uint16
+	gift                 mhfitem.MHFItemStack
+}
 
-	rewards := []struct {
-		HR        uint16
-		Item1     uint16
-		Quantity1 uint16
-		Item2     uint16
-		Quantity2 uint16
-	}{
+// Use the server's rank table, including for clients that send their own item fields.
+func stampcardGift(hr, tier uint16) mhfitem.MHFItemStack {
+	rewards := [...]struct{ minHR, item1, qty1, item2, qty2 uint16 }{
 		{0, 6164, 1, 6164, 2},
 		{50, 6164, 2, 6164, 3},
 		{100, 6164, 3, 5392, 1},
 		{300, 5392, 1, 5392, 3},
 		{999, 5392, 1, 5392, 4},
 	}
-	if s.server.erupeConfig.RealClientMode <= cfg.Z1 {
-		for _, reward := range rewards {
-			if pkt.HR >= reward.HR {
-				pkt.Item1 = reward.Item1
-				pkt.Quantity1 = reward.Quantity1
-				pkt.Item2 = reward.Item2
-				pkt.Quantity2 = reward.Quantity2
-			}
+	selected := rewards[0]
+	for _, row := range rewards[1:] {
+		if hr < row.minHR {
+			break
+		}
+		selected = row
+	}
+	item, qty := selected.item1, selected.qty1
+	if tier == 2 {
+		item, qty = selected.item2, selected.qty2
+	}
+	return mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: item}, Quantity: qty}
+}
+
+func handleMsgMhfStampcardStamp(s *Session, p mhfpacket.MHFPacket) {
+	pkt := p.(*mhfpacket.MsgMhfStampcardStamp)
+	if pkt.Stamps > 0 {
+		s.Lock()
+		ready := s.questStampReady
+		s.questStampReady = false
+		s.Unlock()
+		if !ready {
+			doAckBufFail(s, pkt.AckHandle, nil)
+			return
 		}
 	}
-
-	bf := byteframe.NewByteFrame()
-	bf.WriteUint16(pkt.HR)
-	if s.server.erupeConfig.RealClientMode >= cfg.G1 {
-		bf.WriteUint16(pkt.GR)
-	}
-	var stamps, rewardTier, rewardUnk uint16
-	reward := mhfitem.MHFItemStack{Item: mhfitem.MHFItem{}}
-	stamps32, err := s.server.charRepo.AdjustInt(s.charID, "stampcard", int(pkt.Stamps))
-	stamps = uint16(stamps32)
+	result, err := s.server.stampRepo.StampCard(s.charID, pkt.Stamps)
 	if err != nil {
-		s.logger.Error("Failed to update stampcard", zap.Error(err))
+		if pkt.Stamps > 0 {
+			s.Lock()
+			s.questStampReady = true
+			s.Unlock()
+		}
 		doAckBufFail(s, pkt.AckHandle, nil)
 		return
 	}
-	bf.WriteUint16(stamps - pkt.Stamps)
-	bf.WriteUint16(stamps)
-
-	if stamps/30 > (stamps-pkt.Stamps)/30 {
-		rewardTier = 2
-		rewardUnk = pkt.Reward2
-		reward = mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: pkt.Item2}, Quantity: pkt.Quantity2}
-		addWarehouseItem(s, reward)
-	} else if stamps/15 > (stamps-pkt.Stamps)/15 {
-		rewardTier = 1
-		rewardUnk = pkt.Reward1
-		reward = mhfitem.MHFItemStack{Item: mhfitem.MHFItem{ItemID: pkt.Item1}, Quantity: pkt.Quantity1}
-		addWarehouseItem(s, reward)
+	bf := byteframe.NewByteFrame()
+	bf.WriteUint16(result.hr)
+	if s.server.erupeConfig.RealClientMode >= cfg.G1 {
+		bf.WriteUint16(result.gr)
 	}
-
-	bf.WriteUint16(rewardTier)
-	bf.WriteUint16(rewardUnk)
-	bf.WriteUint16(reward.Item.ItemID)
-	bf.WriteUint16(reward.Quantity)
+	bf.WriteUint16(result.stamps - pkt.Stamps)
+	bf.WriteUint16(result.stamps)
+	bf.WriteUint16(result.tier)
+	switch result.tier {
+	case 1:
+		bf.WriteUint16(pkt.Reward1)
+	case 2:
+		bf.WriteUint16(pkt.Reward2)
+	default:
+		bf.WriteUint16(0)
+	}
+	bf.WriteUint16(result.gift.Item.ItemID)
+	bf.WriteUint16(result.gift.Quantity)
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 

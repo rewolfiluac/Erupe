@@ -44,8 +44,9 @@ func handleMsgMhfEnumerateGuildTresure(s *Session, p mhfpacket.MHFPacket) {
 			doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
 			return
 		}
+		cutoff := treasureHuntCutoff(s)
 		for _, hunt := range guildHunts {
-			if hunt.Start.Add(time.Second * time.Duration(s.server.erupeConfig.GameplayOptions.TreasureHuntExpiry)).After(TimeAdjusted()) {
+			if hunt.Start.After(cutoff) {
 				hunts = append(hunts, *hunt)
 			}
 		}
@@ -106,27 +107,22 @@ func handleMsgMhfRegistGuildTresure(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfAcquireGuildTresure(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireGuildTresure)
-	if err := s.server.guildRepo.AcquireHunt(pkt.HuntID); err != nil {
-		s.logger.Error("Failed to acquire guild treasure hunt", zap.Error(err))
+	if err := s.server.guildRepo.AcquireHunt(pkt.HuntID, s.charID); err != nil {
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
 
+func treasureHuntCutoff(s *Session) time.Time {
+	return TimeAdjusted().Add(-time.Second * time.Duration(s.server.erupeConfig.GameplayOptions.TreasureHuntExpiry))
+}
+
 func handleMsgMhfOperateGuildTresureReport(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfOperateGuildTresureReport)
-	switch pkt.State {
-	case 0: // Report registration
-		if err := s.server.guildRepo.RegisterHuntReport(pkt.HuntID, s.charID); err != nil {
-			s.logger.Error("Failed to register treasure hunt report", zap.Error(err))
-		}
-	case 1: // Collected by hunter
-		if err := s.server.guildRepo.CollectHunt(pkt.HuntID); err != nil {
-			s.logger.Error("Failed to collect treasure hunt", zap.Error(err))
-		}
-	case 2: // Claim treasure
-		if err := s.server.guildRepo.ClaimHuntReward(pkt.HuntID, s.charID); err != nil {
-			s.logger.Error("Failed to claim treasure hunt reward", zap.Error(err))
-		}
+	if err := s.server.guildRepo.OperateHuntReport(pkt.HuntID, s.charID, HuntReportAction(pkt.State), treasureHuntCutoff(s)); err != nil {
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
@@ -152,5 +148,5 @@ func handleMsgMhfGetGuildTresureSouvenir(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfAcquireGuildTresureSouvenir(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireGuildTresureSouvenir)
-	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
+	doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
 }

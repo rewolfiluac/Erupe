@@ -1,11 +1,13 @@
 package channelserver
 
 import (
-	"time"
+	"errors"
+	"math"
 
 	"erupe-ce/common/byteframe"
 	"erupe-ce/common/stringsupport"
 	"erupe-ce/network/mhfpacket"
+
 	"go.uber.org/zap"
 )
 
@@ -59,8 +61,29 @@ func handleMsgMhfOperateGuild(s *Session, p mhfpacket.MHFPacket) {
 			response = 1
 		}
 		bf.WriteUint32(uint32(response))
-	case mhfpacket.OperateGuildDonateRank:
-		bf.WriteBytes(handleDonateRP(s, uint16(pkt.Data1.ReadUint32()), guild, 0))
+	case mhfpacket.OperateGuildDonateRank, mhfpacket.OperateGuildDonateEvent, mhfpacket.OperateGuildDonateRoom:
+		if characterGuildInfo == nil || characterGuildInfo.IsApplicant || characterGuildInfo.GuildID != guild.ID {
+			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+			return
+		}
+		pool := rankPool
+		if pkt.Action == mhfpacket.OperateGuildDonateEvent {
+			pool = eventPool
+		}
+		if pkt.Action == mhfpacket.OperateGuildDonateRoom {
+			pool = roomPool
+		}
+		amount := pkt.Data1.ReadUint32()
+		if pkt.Data1.Err() != nil || amount == 0 || amount > math.MaxUint16 {
+			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+			return
+		}
+		balance, err := handleDonateRP(s, uint16(amount), guild, pool)
+		if err != nil {
+			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+			return
+		}
+		bf.WriteUint32(uint32(balance))
 	case mhfpacket.OperateGuildSetApplicationDeny:
 		if err := s.server.guildRepo.SetRecruiting(guild.ID, false); err != nil {
 			s.logger.Error("Failed to deny guild applications", zap.Error(err))
@@ -109,20 +132,16 @@ func handleMsgMhfOperateGuild(s *Session, p mhfpacket.MHFPacket) {
 		if err := s.server.guildRepo.SetPugiOutfits(guild.ID, pkt.Data1.ReadUint32()); err != nil {
 			s.logger.Error("Failed to unlock guild pugi outfit", zap.Error(err))
 		}
-	case mhfpacket.OperateGuildDonateRoom:
-		quantity := uint16(pkt.Data1.ReadUint32())
-		bf.WriteBytes(handleDonateRP(s, quantity, guild, 2))
-	case mhfpacket.OperateGuildDonateEvent:
-		quantity := uint16(pkt.Data1.ReadUint32())
-		bf.WriteBytes(handleDonateRP(s, quantity, guild, 1))
-		if err := s.server.guildRepo.AddMemberDailyRP(s.charID, quantity); err != nil {
-			s.logger.Error("Failed to update guild character daily RP", zap.Error(err))
-		}
 	case mhfpacket.OperateGuildEventExchange:
-		rp := uint16(pkt.Data1.ReadUint32())
-		balance, err := s.server.guildRepo.ExchangeEventRP(guild.ID, rp)
+		rp := pkt.Data1.ReadUint32()
+		if rp > 65535 || pkt.Data1.Err() != nil {
+			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+			return
+		}
+		balance, err := s.server.guildRepo.ExchangeEventRP(guild.ID, s.charID, uint16(rp))
 		if err != nil {
-			s.logger.Error("Failed to exchange guild event RP", zap.Error(err))
+			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+			return
 		}
 		bf.WriteUint32(balance)
 	case mhfpacket.OperateGuildGraduateRookie, mhfpacket.OperateGuildGraduateReturn:
@@ -172,54 +191,26 @@ func handleChangePugi(s *Session, outfit uint8, guild *Guild, num int) {
 	}
 }
 
-func handleDonateRP(s *Session, amount uint16, guild *Guild, _type int) []byte {
-	bf := byteframe.NewByteFrame()
-	bf.WriteUint32(0)
-	saveData, err := GetCharacterSaveData(s, s.charID)
+func handleDonateRP(s *Session, amount uint16, guild *Guild, pool guildRPPool) (uint16, error) {
+	save, err := GetCharacterSaveData(s, s.charID)
 	if err != nil {
-		return bf.Data()
+		return 0, err
 	}
-	var resetRoom bool
-	if _type == 2 {
-		currentRP, err := s.server.guildRepo.GetRoomRP(guild.ID)
-		if err != nil {
-			s.logger.Error("Failed to get guild room RP", zap.Error(err))
+	if pool == roomPool {
+		if guild.RoomRP >= 30 {
+			return 0, errors.New("invalid guild room balance")
 		}
-		if currentRP+amount >= 30 {
-			amount = 30 - currentRP
-			resetRoom = true
-		}
+		amount = min(amount, 30-guild.RoomRP)
 	}
-	saveData.RP -= amount
-	if err := saveData.Save(s); err != nil {
-		s.logger.Error("Failed to save RP after guild donation", zap.Error(err))
+	if amount == 0 || amount > save.RP {
+		return 0, errors.New("insufficient donation RP")
 	}
-	switch _type {
-	case 0:
-		if err := s.server.guildRepo.AddRankRP(guild.ID, amount); err != nil {
-			s.logger.Error("Failed to update guild rank RP", zap.Error(err))
-		}
-	case 1:
-		if err := s.server.guildRepo.AddEventRP(guild.ID, amount); err != nil {
-			s.logger.Error("Failed to update guild event RP", zap.Error(err))
-		}
-	case 2:
-		if resetRoom {
-			if err := s.server.guildRepo.SetRoomRP(guild.ID, 0); err != nil {
-				s.logger.Error("Failed to reset guild room RP", zap.Error(err))
-			}
-			if err := s.server.guildRepo.SetRoomExpiry(guild.ID, TimeAdjusted().Add(time.Hour*24*7)); err != nil {
-				s.logger.Error("Failed to update guild room expiry", zap.Error(err))
-			}
-		} else {
-			if err := s.server.guildRepo.AddRoomRP(guild.ID, amount); err != nil {
-				s.logger.Error("Failed to update guild room RP", zap.Error(err))
-			}
-		}
+	donation := guildDonation{guildID: guild.ID, pool: pool, amount: amount, previousSave: save.compSave}
+	save.RP -= amount
+	if err := save.saveAtomic(s, &donation); err != nil {
+		return 0, err
 	}
-	_, _ = bf.Seek(0, 0)
-	bf.WriteUint32(uint32(saveData.RP))
-	return bf.Data()
+	return save.RP, nil
 }
 
 func handleAvoidLeadershipUpdate(s *Session, pkt *mhfpacket.MsgMhfOperateGuild, avoidLeadership bool) {

@@ -141,10 +141,23 @@ func TestRepoFestaVoteTrial(t *testing.T) {
 	}
 }
 
-func TestRepoFestaClaimPrize(t *testing.T) {
-	repo, db, charID, _ := setupFestaRepo(t)
+func prepareFestaRewards(t *testing.T, db *sqlx.DB, charID, guildID uint32) (festaPlayer, uint32) {
+	t.Helper()
+	var id uint32
+	if err := db.Get(&id, "INSERT INTO events(event_type,start_time) VALUES ('festa',now()-interval '15 days') RETURNING id"); err != nil {
+		t.Fatal(err)
+	}
+	db.MustExec("INSERT INTO festa_registrations(guild_id,team) VALUES($1,'blue')", guildID)
+	db.MustExec("INSERT INTO festa_submissions VALUES ($1,$2,1,100,now()-interval '2 days')", charID, guildID)
+	return festaPlayer{charID: charID, override: -1, defaultCourses: []uint16{2}}, id
+}
 
-	if err := repo.ClaimPrize(5, charID); err != nil {
+func TestRepoFestaClaimPrize(t *testing.T) {
+	repo, db, charID, guildID := setupFestaRepo(t)
+	player, _ := prepareFestaRewards(t, db, charID, guildID)
+	db.MustExec("INSERT INTO festa_prizes(id,type,tier,souls_req,item_id,num_item) VALUES(5,'guild',1,100,500,1)")
+
+	if err := repo.ClaimPrize(player, festaClaim{kind: "guild", prizeID: 5}); err != nil {
 		t.Fatalf("ClaimPrize failed: %v", err)
 	}
 
@@ -158,7 +171,8 @@ func TestRepoFestaClaimPrize(t *testing.T) {
 }
 
 func TestRepoFestaHasClaimedMainPrize(t *testing.T) {
-	repo, _, charID, _ := setupFestaRepo(t)
+	repo, db, charID, guildID := setupFestaRepo(t)
+	player, id := prepareFestaRewards(t, db, charID, guildID)
 
 	// Not claimed yet
 	if repo.HasClaimedMainPrize(charID) {
@@ -166,7 +180,7 @@ func TestRepoFestaHasClaimedMainPrize(t *testing.T) {
 	}
 
 	// Claim main prize (ID=0)
-	if err := repo.ClaimPrize(0, charID); err != nil {
+	if err := repo.ClaimPrize(player, festaClaim{kind: "main", eventID: id, guildID: guildID}); err != nil {
 		t.Fatalf("ClaimPrize failed: %v", err)
 	}
 
@@ -198,13 +212,14 @@ func TestRepoFestaListPrizes(t *testing.T) {
 }
 
 func TestRepoFestaListPrizesWithClaimed(t *testing.T) {
-	repo, db, charID, _ := setupFestaRepo(t)
+	repo, db, charID, guildID := setupFestaRepo(t)
+	player, _ := prepareFestaRewards(t, db, charID, guildID)
 
 	if _, err := db.Exec("INSERT INTO festa_prizes (id, type, tier, souls_req, item_id, num_item) VALUES (1, 'personal', 1, 100, 500, 1)"); err != nil {
 		t.Fatalf("Setup failed: %v", err)
 	}
 
-	if err := repo.ClaimPrize(1, charID); err != nil {
+	if err := repo.ClaimPrize(player, festaClaim{kind: "personal", prizeID: 1}); err != nil {
 		t.Fatalf("ClaimPrize failed: %v", err)
 	}
 

@@ -9,6 +9,9 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
+// Pre-fix save imports could leave a cached GR on a character below HR999.
+const rewardGRSQL = "(CASE WHEN c.hr = 999 THEN COALESCE(c.gr, 0) ELSE 0 END)"
+
 // SaveAtomicParams bundles all fields needed for an atomic save transaction.
 type SaveAtomicParams struct {
 	CharID     uint32
@@ -31,6 +34,7 @@ type SaveAtomicParams struct {
 	// Optional backup (nil means skip)
 	BackupSlot int
 	BackupData []byte
+	Donation   *guildDonation
 }
 
 // CharacterRepository centralizes all database access for the characters table.
@@ -70,6 +74,13 @@ func (r *CharacterRepository) SaveColumn(charID uint32, column string, data []by
 	return nil
 }
 
+// ConsumeGachaItems clears this page only if another draw or receiver
+// has not already changed the queue.
+func (r *CharacterRepository) ConsumeGachaItems(charID uint32, expected, rest []byte) error {
+	return requireOneRow(r.db.Exec(`UPDATE characters SET gacha_items=$1
+        WHERE id=$2 AND gacha_items=$3`, rest, charID, expected))
+}
+
 // ReadInt reads a single integer column (0 for NULL) by character ID.
 func (r *CharacterRepository) ReadInt(charID uint32, column string) (int, error) {
 	var value int
@@ -77,14 +88,22 @@ func (r *CharacterRepository) ReadInt(charID uint32, column string) (int, error)
 	return value, err
 }
 
-// AdjustInt atomically adds delta to an integer column and returns the new value.
+// AdjustInt atomically applies a change and rejects overdrafts.
 func (r *CharacterRepository) AdjustInt(charID uint32, column string, delta int) (int, error) {
 	var value int
 	err := r.db.QueryRow(
-		"UPDATE characters SET "+column+"=COALESCE("+column+", 0)+$1 WHERE id=$2 RETURNING "+column,
+		"UPDATE characters SET "+column+"=COALESCE("+column+", 0)+$1 WHERE id=$2 AND ($1::integer>=0 OR COALESCE("+column+",0)+$1>=0) RETURNING "+column,
 		delta, charID,
 	).Scan(&value)
 	return value, err
+}
+
+func (r *CharacterRepository) AddKouryouPoints(charID, amount, requiredGR uint32) (int, error) {
+	var balance int
+	err := r.db.QueryRow(`UPDATE characters c SET kouryou_point=COALESCE(kouryou_point,0)+$2
+        WHERE id=$1 AND NOT deleted AND `+rewardGRSQL+`>=$3 AND $2>0
+        RETURNING kouryou_point`, charID, amount, requiredGR).Scan(&balance)
+	return balance, err
 }
 
 // GetName returns the character name by ID.
@@ -101,9 +120,22 @@ func (r *CharacterRepository) GetUserID(charID uint32) (uint32, error) {
 	return userID, err
 }
 
-// UpdateLastLogin sets the last_login timestamp.
+// A gap delays unearned boosts by the missed weeks plus one. Earned
+// rights survive the break. Keep the previous login until it has been used.
 func (r *CharacterRepository) UpdateLastLogin(charID uint32, timestamp int64) error {
-	_, err := r.db.Exec("UPDATE characters SET last_login=$1 WHERE id=$2", timestamp, charID)
+	_, err := r.db.Exec(`WITH previous AS (
+      SELECT id,last_login FROM characters WHERE id=$1 FOR UPDATE
+   ), login AS (
+      UPDATE characters c SET last_login=$2 FROM previous p WHERE c.id=p.id
+      RETURNING p.last_login AS prior
+   )
+   UPDATE login_boost b
+   SET expiration = b.expiration + ceil(($3::bigint-login.prior)::numeric/$4::bigint) * interval '7 days'
+   FROM login
+   WHERE b.char_id=$1 AND login.prior>0 AND login.prior < $3::bigint-$4::bigint
+     AND b.reset=$5 AND b.expiration<=to_timestamp(login.prior)
+     AND b.expiration + (b.week_req-1) * interval '7 days' > to_timestamp(login.prior)`,
+		charID, timestamp, TimeWeekStart().Unix(), secsPerWeek, time.Time{})
 	return err
 }
 
@@ -196,6 +228,32 @@ func (r *CharacterRepository) LoadColumnWithDefault(charID uint32, column string
 func (r *CharacterRepository) SetDeleted(charID uint32) error {
 	_, err := r.db.Exec("UPDATE characters SET deleted=true WHERE id=$1", charID)
 	return err
+}
+
+// ClaimDailyCafe awards the day's quotas and points once, even on concurrent requests.
+func (r *CharacterRepository) ClaimDailyCafe(charID uint32, next time.Time, bonusQuests, dailyQuests uint32, points, limit int) (bool, error) {
+	result, err := r.db.Exec(`UPDATE characters SET daily_time=$2, bonus_quests=$3, daily_quests=$4,
+ netcafe_points=LEAST(COALESCE(netcafe_points,0)::bigint+$5,$6)
+ WHERE id=$1 AND (daily_time IS NULL OR daily_time<$2)`, charID, next, bonusQuests, dailyQuests, points, limit)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+func (r *CharacterRepository) AdjustEtcPoint(charID uint32, pointType uint8, delta int16, allowance uint32) error {
+	if pointType == 2 {
+		_, err := r.AdjustInt(charID, "promo_points", int(delta))
+		return err
+	}
+	if pointType > 1 {
+		return errors.New("unknown quest allowance")
+	}
+	column := [...]string{"bonus_quests", "daily_quests"}[pointType]
+	query := fmt.Sprintf(`UPDATE characters SET %[1]s=%[1]s+$2
+        WHERE id=$1 AND %[1]s+$2>=0 AND ($2<=0 OR (daily_time>$3 AND %[1]s+$2<=$4))`, column)
+	return requireOneRow(r.db.Exec(query, charID, delta, TimeAdjusted(), allowance))
 }
 
 // UpdateDailyCafe sets daily_time, bonus_quests, and daily_quests atomically.
@@ -343,6 +401,12 @@ func (r *CharacterRepository) SaveCharacterDataAtomic(params SaveAtomicParams) e
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback is no-op after commit
+
+	if d := params.Donation; d != nil {
+		if err := d.apply(tx, params.CharID); err != nil {
+			return fmt.Errorf("guild donation: %w", err)
+		}
+	}
 
 	// 1. Save character data + hash
 	if _, err := tx.Exec(

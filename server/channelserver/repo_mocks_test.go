@@ -1,7 +1,9 @@
 package channelserver
 
 import (
+	"bytes"
 	"errors"
+	"erupe-ce/common/mhfitem"
 	"time"
 )
 
@@ -99,7 +101,7 @@ func (m *mockMailRepo) SetLocked(id int, locked bool) error {
 	return nil
 }
 
-func (m *mockMailRepo) MarkItemReceived(id int) error {
+func (m *mockMailRepo) MarkItemReceived(id int, _ uint32) error {
 	m.itemReceivedID = id
 	return nil
 }
@@ -160,6 +162,10 @@ func (m *mockCharacterRepo) ReadInt(_ uint32, column string) (int, error) {
 	return m.ints[column], nil
 }
 
+func (m *mockCharacterRepo) AddKouryouPoints(id, amount, _ uint32) (int, error) {
+	return m.AdjustInt(id, "kouryou_point", int(amount))
+}
+
 func (m *mockCharacterRepo) AdjustInt(_ uint32, column string, delta int) (int, error) {
 	if m.adjustErr != nil {
 		return 0, m.adjustErr
@@ -194,6 +200,16 @@ func (m *mockCharacterRepo) LoadColumn(_ uint32, column string) ([]byte, error) 
 	}
 	return m.columns[column], nil
 }
+func (m *mockCharacterRepo) ConsumeGachaItems(_ uint32, expected, rest []byte) error {
+	if !bytes.Equal(m.columns["gacha_items"], expected) {
+		return errors.New("queue changed")
+	}
+	if m.saveErr != nil {
+		return m.saveErr
+	}
+	m.columns["gacha_items"] = rest
+	return nil
+}
 func (m *mockCharacterRepo) SaveColumn(_ uint32, column string, data []byte) error {
 	m.columns[column] = data
 	return m.saveErr
@@ -221,9 +237,29 @@ func (m *mockCharacterRepo) LoadColumnWithDefault(_ uint32, col string, def []by
 	}
 	return def, nil
 }
-func (m *mockCharacterRepo) SetDeleted(_ uint32) error                                { return nil }
+func (m *mockCharacterRepo) SetDeleted(_ uint32) error { return nil }
+func (m *mockCharacterRepo) ClaimDailyCafe(_ uint32, next time.Time, _, _ uint32, points, limit int) (bool, error) {
+	if !m.times["daily_time"].Before(next) {
+		return false, nil
+	}
+	m.times["daily_time"] = next
+	m.ints["netcafe_points"] = min(m.ints["netcafe_points"]+points, limit)
+	return true, nil
+}
 func (m *mockCharacterRepo) UpdateDailyCafe(_ uint32, _ time.Time, _, _ uint32) error { return nil }
 func (m *mockCharacterRepo) ResetDailyQuests(_ uint32) error                          { return nil }
+func (m *mockCharacterRepo) AdjustEtcPoint(id uint32, pointType uint8, delta int16, allowance uint32) error {
+	if pointType > 2 {
+		return errNotFound
+	}
+	col := [...]string{"bonus_quests", "daily_quests", "promo_points"}[pointType]
+	v := m.ints[col] + int(delta)
+	if v < 0 || (pointType != 2 && delta > 0 && uint32(v) > allowance) {
+		return errNotFound
+	}
+	return m.SaveInt(id, col, v)
+}
+
 func (m *mockCharacterRepo) ReadEtcPoints(_ uint32) (uint32, uint32, uint32, error) {
 	return m.etcBonusQuests, m.etcDailyQuests, m.etcPromoPoints, m.etcPointsErr
 }
@@ -540,23 +576,20 @@ func (m *mockGuildRepo) CreateHunt(_, _, _, _ uint32, _ []byte, _ string) error 
 	return m.createHuntErr
 }
 
-func (m *mockGuildRepo) AcquireHunt(id uint32) error {
+func (m *mockGuildRepo) AcquireHunt(id, _ uint32) error {
 	m.acquireHuntID = id
 	return nil
 }
 
-func (m *mockGuildRepo) RegisterHuntReport(id, _ uint32) error {
-	m.reportHuntID = id
-	return nil
-}
-
-func (m *mockGuildRepo) CollectHunt(id uint32) error {
-	m.collectHuntID = id
-	return nil
-}
-
-func (m *mockGuildRepo) ClaimHuntReward(id, _ uint32) error {
-	m.claimHuntID = id
+func (m *mockGuildRepo) OperateHuntReport(id, _ uint32, action HuntReportAction, _ time.Time) error {
+	switch action {
+	case registerHunt:
+		m.reportHuntID = id
+	case collectHunt:
+		m.collectHuntID = id
+	case claimHunt:
+		m.claimHuntID = id
+	}
 	return nil
 }
 
@@ -596,7 +629,7 @@ func (m *mockGuildRepo) SetRecruiting(_ uint32, _ bool) error                   
 func (m *mockGuildRepo) SetPugiOutfits(_ uint32, _ uint32) error                   { return nil }
 func (m *mockGuildRepo) SetRecruiter(_ uint32, _ bool) error                       { return nil }
 func (m *mockGuildRepo) AddMemberDailyRP(_ uint32, _ uint16) error                 { return nil }
-func (m *mockGuildRepo) ExchangeEventRP(_ uint32, _ uint16) (uint32, error)        { return 0, nil }
+func (m *mockGuildRepo) ExchangeEventRP(_, _ uint32, _ uint16) (uint32, error)     { return 0, nil }
 func (m *mockGuildRepo) AddRankRP(_ uint32, _ uint16) error                        { return nil }
 func (m *mockGuildRepo) AddEventRP(_ uint32, _ uint16) error                       { return nil }
 func (m *mockGuildRepo) GetRoomRP(_ uint32) (uint16, error)                        { return 0, nil }
@@ -640,21 +673,15 @@ func (m *mockUserRepoForItems) SetItemBox(_ uint32, data []byte) error {
 func (m *mockUserRepoForItems) GetGachaPoints(_ uint32) (uint32, uint32, uint32, error) {
 	return 0, 0, 0, nil
 }
-func (m *mockUserRepoForItems) GetTrialCoins(_ uint32) (uint16, error)        { return 0, nil }
-func (m *mockUserRepoForItems) DeductTrialCoins(_ uint32, _ uint32) error     { return nil }
-func (m *mockUserRepoForItems) DeductPremiumCoins(_ uint32, _ uint32) error   { return nil }
-func (m *mockUserRepoForItems) AddPremiumCoins(_ uint32, _ uint32) error      { return nil }
-func (m *mockUserRepoForItems) AddTrialCoins(_ uint32, _ uint32) error        { return nil }
-func (m *mockUserRepoForItems) DeductFrontierPoints(_ uint32, _ uint32) error { return nil }
-func (m *mockUserRepoForItems) AddFrontierPoints(_ uint32, _ uint32) error    { return nil }
+func (m *mockUserRepoForItems) SpendGachaCoins(_, _, _ uint32) error       { return nil }
+func (m *mockUserRepoForItems) AddPremiumCoins(_ uint32, _ uint32) error   { return nil }
+func (m *mockUserRepoForItems) AddTrialCoins(_ uint32, _ uint32) error     { return nil }
+func (m *mockUserRepoForItems) AddFrontierPoints(_ uint32, _ uint32) error { return nil }
 func (m *mockUserRepoForItems) AdjustFrontierPointsDeduct(_ uint32, _ int) (uint32, error) {
 	return 0, nil
 }
 func (m *mockUserRepoForItems) AdjustFrontierPointsCredit(_ uint32, _ int) (uint32, error) {
 	return 0, nil
-}
-func (m *mockUserRepoForItems) AddFrontierPointsFromGacha(_ uint32, _ uint32, _ uint8) error {
-	return nil
 }
 func (m *mockUserRepoForItems) GetRights(_ uint32) (uint32, error)              { return 0, nil }
 func (m *mockUserRepoForItems) SetRights(_ uint32, _ uint32) error              { return nil }
@@ -678,13 +705,13 @@ func (m *mockUserRepoForItems) SetLanguage(_ uint32, _ string) error { return ni
 // --- mockStampRepoForItems ---
 
 type mockStampRepoForItems struct {
+	house           *mockHouseRepoForItems
 	checkedTime     time.Time
 	checkedErr      error
 	totals          [2]uint16 // total, redeemed
 	totalsErr       error
 	initCalled      bool
 	incrementCalled bool
-	setCalled       bool
 	exchangeResult  [2]uint16
 	exchangeErr     error
 	yearlyResult    [2]uint16
@@ -697,34 +724,31 @@ type mockStampRepoForItems struct {
 	monthlySetType    string
 }
 
-func (m *mockStampRepoForItems) GetChecked(_ uint32, _ string) (time.Time, error) {
-	return m.checkedTime, m.checkedErr
+func (m *mockStampRepoForItems) StampCard(_ uint32, _ uint16) (stampcardResult, error) {
+	return stampcardResult{}, errNotFound
 }
 
-func (m *mockStampRepoForItems) Init(_ uint32, _ time.Time) error {
-	m.initCalled = true
-	return nil
+func (m *mockStampRepoForItems) CheckWeekly(_ uint32, _ string) (uint16, uint16, bool, error) {
+	m.initCalled = m.checkedErr != nil
+	m.incrementCalled = m.checkedTime.Before(TimeWeekStart())
+	return m.totals[0], m.totals[1], m.incrementCalled, m.totalsErr
 }
-
-func (m *mockStampRepoForItems) SetChecked(_ uint32, _ string, _ time.Time) error {
-	m.setCalled = true
-	return nil
-}
-
-func (m *mockStampRepoForItems) IncrementTotal(_ uint32, _ string) error {
-	m.incrementCalled = true
-	return nil
-}
-
+func (m *mockStampRepoForItems) Init(_ uint32, _ time.Time) error { return nil }
 func (m *mockStampRepoForItems) GetTotals(_ uint32, _ string) (uint16, uint16, error) {
 	return m.totals[0], m.totals[1], m.totalsErr
 }
 
-func (m *mockStampRepoForItems) ExchangeYearly(_ uint32) (uint16, uint16, error) {
+func (m *mockStampRepoForItems) ExchangeYearly(id uint32) (uint16, uint16, error) {
+	if m.yearlyErr == nil {
+		m.yearlyErr = m.house.UpdateWarehouseBox(id, giftBoxIndex, func(box *warehouseBox) error { return box.addItems([]mhfitem.MHFItemStack{stampTicket("hl", true)}) })
+	}
 	return m.yearlyResult[0], m.yearlyResult[1], m.yearlyErr
 }
 
-func (m *mockStampRepoForItems) Exchange(_ uint32, _ string) (uint16, uint16, error) {
+func (m *mockStampRepoForItems) Exchange(id uint32, kind string) (uint16, uint16, error) {
+	if m.exchangeErr == nil {
+		m.exchangeErr = m.house.UpdateWarehouseBox(id, giftBoxIndex, func(box *warehouseBox) error { return box.addItems([]mhfitem.MHFItemStack{stampTicket(kind, false)}) })
+	}
 	return m.exchangeResult[0], m.exchangeResult[1], m.exchangeErr
 }
 
@@ -830,11 +854,9 @@ func (m *mockSessionRepo) UpdatePlayerCount(_ uint16, _ int) error { return m.up
 // --- mockGachaRepo ---
 
 type mockGachaRepo struct {
-	// GetEntryForTransaction
-	txItemType   uint8
-	txItemNumber uint16
-	txRolls      int
-	txErr        error
+	pending []byte
+	txRolls int
+	txErr   error
 
 	// GetRewardPool
 	rewardPool    []GachaEntry
@@ -870,8 +892,15 @@ type mockGachaRepo struct {
 	weightDivisor float64
 }
 
-func (m *mockGachaRepo) GetEntryForTransaction(_ uint32, _ uint8) (uint8, uint16, int, error) {
-	return m.txItemType, m.txItemNumber, m.txRolls, m.txErr
+func (m *mockGachaRepo) Draw(_ gachaPlay, draw drawGacha) error {
+	if m.txErr != nil {
+		return m.txErr
+	}
+	next, err := draw(m, m.txRolls, m.pending, TimeAdjusted())
+	if err == nil {
+		m.pending = next
+	}
+	return err
 }
 func (m *mockGachaRepo) GetRewardPool(_ uint32) ([]GachaEntry, error) {
 	return m.rewardPool, m.rewardPoolErr
@@ -943,11 +972,13 @@ type shopPurchaseRecord struct {
 func (m *mockShopRepo) GetShopItems(_ uint8, _ uint32, _ uint32) ([]ShopItem, error) {
 	return m.shopItems, m.shopItemsErr
 }
-func (m *mockShopRepo) RecordPurchase(charID, itemHash, quantity uint32) error {
-	m.purchases = append(m.purchases, shopPurchaseRecord{charID, itemHash, quantity})
+func (m *mockShopRepo) RecordPurchases(charID uint32, purchases []shopPurchase) error {
+	for _, p := range purchases {
+		m.purchases = append(m.purchases, shopPurchaseRecord{charID, p.ID, p.Quantity})
+	}
 	return m.recordErr
 }
-func (m *mockShopRepo) GetFpointItem(_ uint32) (int, int, error) {
+func (m *mockShopRepo) GetFpointItem(_ uint32, _, _ uint16, _ bool) (int, int, error) {
 	return m.fpointQuantity, m.fpointValue, m.fpointItemErr
 }
 func (m *mockShopRepo) GetFpointExchangeList() ([]FPointExchange, error) {
@@ -960,11 +991,6 @@ type mockUserRepoGacha struct {
 	mockUserRepoForItems
 
 	gachaFP, gachaGP, gachaGT uint32
-	trialCoins                uint16
-	deductTrialErr            error
-	deductPremiumErr          error
-	deductFPErr               error
-	addFPFromGachaErr         error
 
 	fpDeductBalance uint32
 	fpDeductErr     error
@@ -978,15 +1004,6 @@ type mockUserRepoGacha struct {
 
 func (m *mockUserRepoGacha) GetGachaPoints(_ uint32) (uint32, uint32, uint32, error) {
 	return m.gachaFP, m.gachaGP, m.gachaGT, nil
-}
-func (m *mockUserRepoGacha) GetTrialCoins(_ uint32) (uint16, error)    { return m.trialCoins, nil }
-func (m *mockUserRepoGacha) DeductTrialCoins(_ uint32, _ uint32) error { return m.deductTrialErr }
-func (m *mockUserRepoGacha) DeductPremiumCoins(_ uint32, _ uint32) error {
-	return m.deductPremiumErr
-}
-func (m *mockUserRepoGacha) DeductFrontierPoints(_ uint32, _ uint32) error { return m.deductFPErr }
-func (m *mockUserRepoGacha) AddFrontierPointsFromGacha(_ uint32, _ uint32, _ uint8) error {
-	return m.addFPFromGachaErr
 }
 func (m *mockUserRepoGacha) AdjustFrontierPointsDeduct(_ uint32, _ int) (uint32, error) {
 	return m.fpDeductBalance, m.fpDeductErr
@@ -1105,7 +1122,10 @@ func (m *mockFestaRepo) SubmitSouls(_, _ uint32, souls []uint16) error {
 	m.submittedSouls = souls
 	return m.submitErr
 }
-func (m *mockFestaRepo) ClaimPrize(_ uint32, _ uint32) error { return nil }
+func (m *mockFestaRepo) Progress(_ festaPlayer) (festaProgress, error) {
+	return festaProgress{personal: m.charSouls, claimed: m.hasClaimed}, m.charErr
+}
+func (m *mockFestaRepo) ClaimPrize(_ festaPlayer, _ festaClaim) error { return nil }
 func (m *mockFestaRepo) ListPrizes(_ uint32, _ string) ([]Prize, error) {
 	return m.prizes, m.prizesErr
 }
@@ -1198,23 +1218,29 @@ func (m *mockDivaRepo) AddInterceptionPoints(_ uint32, _ int, _ int) error { ret
 // --- mockEventRepo ---
 
 type mockEventRepo struct {
-	feature       activeFeature
-	featureErr    error
-	loginBoosts   []loginBoost
-	loginBoostErr error
-	eventQuests   []EventQuest
-	eventQuestErr error
+	activatedUntil time.Time
+	feature        activeFeature
+	featureErr     error
+	loginBoosts    []loginBoost
+	loginBoostErr  error
+	eventQuests    []EventQuest
+	eventQuestErr  error
 }
 
 func (m *mockEventRepo) GetFeatureWeapon(_ time.Time) (activeFeature, error) {
 	return m.feature, m.featureErr
 }
 func (m *mockEventRepo) InsertFeatureWeapon(_ time.Time, _ uint32) error { return nil }
-func (m *mockEventRepo) GetLoginBoosts(_ uint32) ([]loginBoost, error) {
-	return m.loginBoosts, m.loginBoostErr
+func (m *mockEventRepo) GetLoginBoosts(_ uint32) ([]loginBoost, time.Time, error) {
+	return m.loginBoosts, time.Time{}, m.loginBoostErr
 }
-func (m *mockEventRepo) InsertLoginBoost(_ uint32, _ uint8, _, _ time.Time) error { return nil }
-func (m *mockEventRepo) UpdateLoginBoost(_ uint32, _ uint8, _, _ time.Time) error { return nil }
+func (m *mockEventRepo) HasActiveLoginBoost(_ uint32, _ time.Time) (bool, error) {
+	return false, m.loginBoostErr
+}
+func (m *mockEventRepo) ActivateBoost(_ uint32, _ uint8, duration time.Duration) (time.Time, error) {
+	m.activatedUntil = TimeAdjusted().Add(duration)
+	return m.activatedUntil, m.loginBoostErr
+}
 func (m *mockEventRepo) GetEventQuests() ([]EventQuest, error) {
 	return m.eventQuests, m.eventQuestErr
 }
@@ -1262,6 +1288,7 @@ func (m *mockMercenaryRepo) GetGuildAirou(_ uint32) ([][]byte, error) {
 // --- mockCafeRepo ---
 
 type mockCafeRepo struct {
+	seconds       int64
 	bonuses       []CafeBonus
 	bonusesErr    error
 	claimable     []CafeBonus
@@ -1271,7 +1298,13 @@ type mockCafeRepo struct {
 	bonusItemErr  error
 }
 
-func (m *mockCafeRepo) ResetAccepted(_ uint32) error             { return nil }
+func (m *mockCafeRepo) Duration(_ uint32, seconds int64) (int64, time.Time, error) {
+	m.seconds += seconds
+	return m.seconds, TimeWeekNext(), nil
+}
+func (m *mockCafeRepo) ClaimBonuses(_ uint32, _ []uint32, _ int64, _ int) error {
+	return m.bonusItemErr
+}
 func (m *mockCafeRepo) GetBonuses(_ uint32) ([]CafeBonus, error) { return m.bonuses, m.bonusesErr }
 func (m *mockCafeRepo) GetClaimable(_ uint32, _ int64) ([]CafeBonus, error) {
 	return m.claimable, m.claimableErr

@@ -1,11 +1,5 @@
 package channelserver
 
-import (
-	"context"
-
-	"erupe-ce/common/stringsupport"
-)
-
 // ListAdventures returns all adventures for a guild.
 func (r *GuildRepository) ListAdventures(guildID uint32) ([]*GuildAdventure, error) {
 	rows, err := r.db.Queryx(
@@ -41,25 +35,15 @@ func (r *GuildRepository) CreateAdventureWithCharge(guildID, destination, charge
 	return err
 }
 
-// CollectAdventure marks an adventure as collected by the given character (CSV append).
-// Uses SELECT FOR UPDATE to prevent concurrent double-collect.
+// CollectAdventure appends to the existing CSV once, after the expedition returns.
 func (r *GuildRepository) CollectAdventure(adventureID uint32, charID uint32) error {
-	tx, err := r.db.BeginTxx(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var collectedBy string
-	err = tx.QueryRow("SELECT collected_by FROM guild_adventures WHERE id = $1 FOR UPDATE", adventureID).Scan(&collectedBy)
-	if err != nil {
-		return err
-	}
-	collectedBy = stringsupport.CSVAdd(collectedBy, int(charID))
-	if _, err = tx.Exec("UPDATE guild_adventures SET collected_by = $1 WHERE id = $2", collectedBy, adventureID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return requireOneRow(r.db.Exec(`
+		UPDATE guild_adventures a
+		SET collected_by=concat_ws(',', NULLIF(a.collected_by, ''), $2::bigint::text)
+		WHERE a.id=$1 AND a.return <= $3
+		  AND $2::bigint::text <> ALL(string_to_array(a.collected_by, ','))
+		  AND EXISTS (SELECT FROM guild_characters c WHERE c.guild_id=a.guild_id AND c.character_id=$2)`,
+		adventureID, charID, TimeAdjusted().Unix()))
 }
 
 // ChargeAdventure adds charge to a guild adventure.

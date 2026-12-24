@@ -36,8 +36,13 @@ func (r *GuildRepository) UpdateMeal(mealID, newMealID, level uint32, createdAt 
 	return err
 }
 
-// ClaimHuntBox updates the box_claimed timestamp for a guild character.
+// ClaimHuntBox consumes only kills made since this member's previous claim.
 func (r *GuildRepository) ClaimHuntBox(charID uint32, claimedAt time.Time) error {
-	_, err := r.db.Exec(`UPDATE guild_characters SET box_claimed=$1 WHERE character_id=$2`, claimedAt, charID)
-	return err
+	return requireOneRow(r.db.Exec(`
+		UPDATE guild_characters claimant SET box_claimed=$1
+		WHERE claimant.character_id=$2 AND EXISTS (
+			SELECT FROM kill_logs k JOIN guild_characters hunter ON hunter.character_id=k.character_id
+			WHERE hunter.guild_id=claimant.guild_id AND k.quantity>0
+			  AND k.timestamp>=hunter.joined_at AND k.timestamp>claimant.box_claimed AND k.timestamp<=$1
+		)`, claimedAt, charID))
 }

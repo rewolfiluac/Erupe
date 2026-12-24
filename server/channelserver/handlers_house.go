@@ -412,15 +412,6 @@ func handleMsgMhfOperateWarehouse(s *Session, p mhfpacket.MHFPacket) {
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 
-func addWarehouseItem(s *Session, item mhfitem.MHFItemStack) {
-	err := s.server.houseRepo.UpdateWarehouseBox(s.charID, giftBoxIndex, func(box *warehouseBox) error {
-		return box.addItems([]mhfitem.MHFItemStack{item})
-	})
-	if err != nil {
-		s.logger.Error("Failed to update warehouse gift box", zap.Error(err))
-	}
-}
-
 func handleMsgMhfEnumerateWarehouse(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfEnumerateWarehouse)
 	if pkt.BoxIndex > giftBoxIndex || pkt.BoxType > 1 {

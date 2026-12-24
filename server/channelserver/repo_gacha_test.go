@@ -71,7 +71,8 @@ func TestRepoGachaGetEntryForTransaction(t *testing.T) {
 		t.Fatalf("Setup failed: %v", err)
 	}
 
-	itemType, itemNumber, rolls, err := repo.GetEntryForTransaction(shopID, 5)
+	price, err := repo.GetEntryForTransaction(shopID, 5)
+	itemType, itemNumber, rolls := price.itemType, price.amount, price.rolls
 	if err != nil {
 		t.Fatalf("GetEntryForTransaction failed: %v", err)
 	}

@@ -1,22 +1,30 @@
 package channelserver
 
 import (
+	"fmt"
+	"io"
+	"math"
+	"time"
+
 	"erupe-ce/common/byteframe"
 	"erupe-ce/common/mhfcourse"
 	ps "erupe-ce/common/pascalstring"
 	cfg "erupe-ce/config"
 	"erupe-ce/network/mhfpacket"
-	"fmt"
+
 	"go.uber.org/zap"
-	"io"
-	"time"
 )
 
 func handleMsgMhfAcquireCafeItem(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireCafeItem)
+	if pkt.PointCost == 0 || pkt.PointCost > math.MaxInt32 {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
+	}
 	netcafePoints, err := adjustCharacterInt(s, "netcafe_points", -int(pkt.PointCost))
 	if err != nil {
-		s.logger.Error("Failed to deduct netcafe points", zap.Error(err))
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
 	}
 	resp := byteframe.NewByteFrame()
 	resp.WriteUint32(uint32(netcafePoints))
@@ -36,70 +44,58 @@ func handleMsgMhfUpdateCafepoint(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfCheckDailyCafepoint(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfCheckDailyCafepoint)
-
-	midday := TimeMidnight().Add(12 * time.Hour)
-	if TimeAdjusted().After(midday) {
-		midday = midday.Add(24 * time.Hour)
+	next := TimeMidnight().Add(12 * time.Hour)
+	if !TimeAdjusted().Before(next) {
+		next = next.Add(24 * time.Hour)
 	}
-
-	// get time after which daily claiming would be valid from db
-	dailyTime, err := s.server.charRepo.ReadTime(s.charID, "daily_time", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
+	points := 1
+	if mhfcourse.CourseExists(2, s.courses) {
+		points += 3
+	}
+	if mhfcourse.CourseExists(3, s.courses) {
+		points++
+	}
+	opts := s.server.erupeConfig.GameplayOptions
+	granted, err := s.server.charRepo.ClaimDailyCafe(s.charID, next, opts.BonusQuestAllowance, opts.DailyQuestAllowance, points, opts.MaximumNP)
 	if err != nil {
-		s.logger.Error("Failed to get daily_time savedata from db", zap.Error(err))
+		s.logger.Error("Failed to claim daily benefits", zap.Error(err))
+		doAckBufFail(s, pkt.AckHandle, nil)
+		return
 	}
-
-	var bondBonus, bonusQuests, dailyQuests uint32
 	bf := byteframe.NewByteFrame()
-	if midday.After(dailyTime) {
-		if err := addPointNetcafe(s, 5); err != nil {
-			s.logger.Error("Failed to add daily netcafe points", zap.Error(err))
-		}
-		bondBonus = 5 // Bond point bonus quests
-		bonusQuests = s.server.erupeConfig.GameplayOptions.BonusQuestAllowance
-		dailyQuests = s.server.erupeConfig.GameplayOptions.DailyQuestAllowance
-		if err := s.server.charRepo.UpdateDailyCafe(s.charID, midday, bonusQuests, dailyQuests); err != nil {
-			s.logger.Error("Failed to update daily cafe data", zap.Error(err))
-		}
-		bf.WriteBool(true) // Success?
+	bf.WriteBool(granted)
+	if granted {
+		bf.WriteUint32(5) // Bond points
+		bf.WriteUint32(opts.BonusQuestAllowance)
+		bf.WriteUint32(opts.DailyQuestAllowance)
 	} else {
-		bf.WriteBool(false)
+		bf.WriteBytes(make([]byte, 12))
 	}
-	bf.WriteUint32(bondBonus)
-	bf.WriteUint32(bonusQuests)
-	bf.WriteUint32(dailyQuests)
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
+}
+
+func hasCafeCourse(s *Session) bool {
+	const officialCafe, combinedCafe, nCourse = 26, 30, 9
+	return mhfcourse.CourseExists(officialCafe, s.courses) || (mhfcourse.CourseExists(combinedCafe, s.courses) && !mhfcourse.CourseExists(nCourse, s.courses))
+}
+
+func cafeSessionSeconds(s *Session) int64 {
+	if s.sessionStart <= 0 || !hasCafeCourse(s) {
+		return 0
+	}
+	return max(0, TimeAdjusted().Unix()-max(s.sessionStart, s.cafeStart, TimeWeekStart().Unix()))
 }
 
 func handleMsgMhfGetCafeDuration(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfGetCafeDuration)
-	bf := byteframe.NewByteFrame()
-
-	cafeReset, err := s.server.charRepo.ReadTime(s.charID, "cafe_reset", time.Time{})
+	cafeTime, cafeReset, err := s.server.cafeRepo.Duration(s.charID, 0)
 	if err != nil {
-		cafeReset = TimeWeekNext()
-		if err := s.server.charRepo.SaveTime(s.charID, "cafe_reset", cafeReset); err != nil {
-			s.logger.Error("Failed to set cafe reset time", zap.Error(err))
-		}
-	}
-	if TimeAdjusted().After(cafeReset) {
-		cafeReset = TimeWeekNext()
-		if err := s.server.charRepo.ResetCafeTime(s.charID, cafeReset); err != nil {
-			s.logger.Error("Failed to reset cafe time", zap.Error(err))
-		}
-		if err := s.server.cafeRepo.ResetAccepted(s.charID); err != nil {
-			s.logger.Error("Failed to delete accepted cafe bonuses", zap.Error(err))
-		}
-	}
-
-	cafeTime, err := readCharacterInt(s, "cafe_time")
-	if err != nil {
-		s.logger.Error("Failed to get cafe time", zap.Error(err))
-		doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
+		s.logger.Error("Failed to read cafe duration", zap.Error(err))
+		doAckBufFail(s, pkt.AckHandle, nil)
 		return
 	}
-	if mhfcourse.CourseExists(30, s.courses) {
-		cafeTime = int(TimeAdjusted().Unix()) - int(s.sessionStart) + cafeTime
-	}
+	cafeTime += cafeSessionSeconds(s)
+	bf := byteframe.NewByteFrame()
 	bf.WriteUint32(uint32(cafeTime))
 	if s.server.erupeConfig.RealClientMode >= cfg.ZZ {
 		bf.WriteUint16(0)
@@ -147,8 +143,8 @@ func handleMsgMhfReceiveCafeDurationBonus(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfReceiveCafeDurationBonus)
 	bf := byteframe.NewByteFrame()
 	bf.WriteUint32(0)
-	claimable, err := s.server.cafeRepo.GetClaimable(s.charID, TimeAdjusted().Unix()-s.sessionStart)
-	if err != nil || !mhfcourse.CourseExists(30, s.courses) {
+	claimable, err := s.server.cafeRepo.GetClaimable(s.charID, cafeSessionSeconds(s))
+	if err != nil || !hasCafeCourse(s) {
 		doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 	} else {
 		for _, cb := range claimable {
@@ -165,48 +161,32 @@ func handleMsgMhfReceiveCafeDurationBonus(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfPostCafeDurationBonusReceived(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfPostCafeDurationBonusReceived)
-	for _, cbID := range pkt.CafeBonusID {
-		itemType, quantity, err := s.server.cafeRepo.GetBonusItem(cbID)
-		if err == nil {
-			if itemType == 17 {
-				if err := addPointNetcafe(s, int(quantity)); err != nil {
-					s.logger.Error("Failed to add cafe bonus netcafe points", zap.Error(err))
-				}
-			}
-		}
-		if err := s.server.cafeRepo.AcceptBonus(cbID, s.charID); err != nil {
-			s.logger.Error("Failed to insert accepted cafe bonus", zap.Error(err))
-		}
+	if !hasCafeCourse(s) || len(pkt.CafeBonusID) == 0 {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
+	}
+	if err := s.server.cafeRepo.ClaimBonuses(s.charID, pkt.CafeBonusID, cafeSessionSeconds(s), s.server.erupeConfig.GameplayOptions.MaximumNP); err != nil {
+		s.logger.Warn("Failed to claim cafe duration bonus", zap.Error(err))
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
 
-func addPointNetcafe(s *Session, p int) error {
-	points, err := readCharacterInt(s, "netcafe_points")
-	if err != nil {
-		return err
-	}
-	points = min(points+p, s.server.erupeConfig.GameplayOptions.MaximumNP)
-	if err := s.server.charRepo.SaveInt(s.charID, "netcafe_points", points); err != nil {
-		s.logger.Error("Failed to update netcafe points", zap.Error(err))
-		return fmt.Errorf("save netcafe points: %w", err)
-	}
-	return nil
-}
-
 func handleMsgMhfStartBoostTime(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfStartBoostTime)
-	bf := byteframe.NewByteFrame()
-	boostLimit := TimeAdjusted().Add(time.Duration(s.server.erupeConfig.GameplayOptions.BoostTimeDuration) * time.Second)
-	if s.server.erupeConfig.GameplayOptions.DisableBoostTime {
-		bf.WriteUint32(0)
-		doAckBufSucceed(s, pkt.AckHandle, bf.Data())
+	options := s.server.erupeConfig.GameplayOptions
+	if options.DisableBoostTime || !hasCafeCourse(s) {
+		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
-	if err := s.server.charRepo.SaveTime(s.charID, "boost_time", boostLimit); err != nil {
-		s.logger.Error("Failed to update boost time", zap.Error(err))
+	until, err := s.server.eventRepo.ActivateBoost(s.charID, 0, time.Duration(options.BoostTimeDuration)*time.Second)
+	if err != nil || until.IsZero() {
+		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
-	bf.WriteUint32(uint32(boostLimit.Unix()))
+	bf := byteframe.NewByteFrame()
+	bf.WriteUint32(uint32(until.Unix()))
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 
@@ -225,7 +205,7 @@ func handleMsgMhfGetBoostTimeLimit(s *Session, p mhfpacket.MHFPacket) {
 	// client interprets as permanently active (see the year-1906 rows
 	// left behind by the pre-#187 bug). Harmonise with GetBoostRight
 	// so the two handlers always agree on the same row.
-	if err != nil || s.server.erupeConfig.GameplayOptions.DisableBoostTime ||
+	if err != nil || !hasCafeCourse(s) || s.server.erupeConfig.GameplayOptions.DisableBoostTime ||
 		boostLimit.IsZero() || !boostLimit.After(TimeAdjusted()) {
 		bf.WriteUint32(0)
 	} else {
@@ -236,7 +216,7 @@ func handleMsgMhfGetBoostTimeLimit(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfGetBoostRight(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfGetBoostRight)
-	if s.server.erupeConfig.GameplayOptions.DisableBoostTime {
+	if s.server.erupeConfig.GameplayOptions.DisableBoostTime || !hasCafeCourse(s) {
 		doAckBufSucceed(s, pkt.AckHandle, []byte{0x00, 0x00, 0x00, 0x00})
 		return
 	}
@@ -247,6 +227,10 @@ func handleMsgMhfGetBoostRight(s *Session, p mhfpacket.MHFPacket) {
 	}
 	if boostLimit.After(TimeAdjusted()) {
 		doAckBufSucceed(s, pkt.AckHandle, []byte{0x00, 0x00, 0x00, 0x01})
+	} else if !boostLimit.Add(-time.Duration(s.server.erupeConfig.GameplayOptions.BoostTimeDuration) * time.Second).Before(TimeMidnight()) {
+		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
+	} else if active, err := s.server.eventRepo.HasActiveLoginBoost(s.charID, TimeAdjusted()); err != nil || active {
+		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
 	} else {
 		doAckBufSucceed(s, pkt.AckHandle, []byte{0x00, 0x00, 0x00, 0x02})
 	}

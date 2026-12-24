@@ -161,10 +161,19 @@ func handleMsgMhfOprtMail(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfOprtMail)
 
 	if int(pkt.AccIndex) >= len(s.mailList) {
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+		return
+	}
+	id := s.mailList[pkt.AccIndex]
+	if pkt.Operation == mhfpacket.OperateMailAcquireItem {
+		if err := s.server.mailRepo.MarkItemReceived(id, s.charID); err != nil {
+			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+			return
+		}
 		doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
-	mail, err := s.server.mailRepo.GetByID(s.mailList[pkt.AccIndex])
+	mail, err := s.server.mailRepo.GetByID(id)
 	if err != nil {
 		doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 		return
@@ -182,10 +191,6 @@ func handleMsgMhfOprtMail(s *Session, p mhfpacket.MHFPacket) {
 	case mhfpacket.OperateMailUnlock:
 		if err := s.server.mailRepo.SetLocked(mail.ID, false); err != nil {
 			s.logger.Error("Failed to unlock mail", zap.Error(err))
-		}
-	case mhfpacket.OperateMailAcquireItem:
-		if err := s.server.mailRepo.MarkItemReceived(mail.ID); err != nil {
-			s.logger.Error("Failed to mark mail item received", zap.Error(err))
 		}
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))

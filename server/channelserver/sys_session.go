@@ -53,6 +53,8 @@ type Session struct {
 	cachedI18nLang   string // Lang the cachedI18n was built for
 	logKey           []byte
 	sessionStart     int64
+	cafeStart        int64
+	questStampReady  bool
 	courses          []mhfcourse.Course
 	token            string
 	kqf              []byte

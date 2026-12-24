@@ -177,7 +177,7 @@ func NewServer(config *Config) *Server {
 	s.mailService = NewMailService(s.mailRepo, s.guildRepo, s.logger)
 	s.guildService = NewGuildService(s.guildRepo, s.mailService, s.charRepo, s.logger)
 	s.achievementService = NewAchievementService(s.achievementRepo, s.logger)
-	s.gachaService = NewGachaService(s.gachaRepo, s.userRepo, s.charRepo, s.logger, config.ErupeConfig.GameplayOptions.MaximumNP)
+	s.gachaService = NewGachaService(s.gachaRepo)
 	s.towerService = NewTowerService(s.towerRepo, s.logger)
 	s.festaService = NewFestaService(s.festaRepo, s.logger)
 

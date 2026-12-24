@@ -49,16 +49,6 @@ type CampaignReward struct {
 	Deadline time.Time `db:"deadline"`
 }
 
-// campaignRequiredStamps returns the stamp requirement for a campaign,
-// clamping to a minimum of 1. Campaigns with 0 stamps in the DB are
-// treated as requiring a single stamp (code redemption) to unlock.
-func campaignRequiredStamps(stamps int) int {
-	if stamps < 1 {
-		return 1
-	}
-	return stamps
-}
-
 func handleMsgMhfEnumerateCampaign(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfEnumerateCampaign)
 	if s.server.db == nil {
@@ -155,24 +145,13 @@ func handleMsgMhfStateCampaign(s *Session, p mhfpacket.MHFPacket) {
 		return
 	}
 	bf := byteframe.NewByteFrame()
-	var required int
-	var deadline time.Time
-	var stamps []uint32
-
-	err := s.server.db.Select(&stamps, "SELECT id FROM campaign_state WHERE campaign_id = $1 AND character_id = $2", pkt.CampaignID, s.charID)
-	if err != nil {
-		doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
-		return
-	}
-	err = s.server.db.QueryRow(`SELECT stamps, end_time FROM campaigns WHERE id = $1`, pkt.CampaignID).Scan(&required, &deadline)
+	stamps, ready, err := campaignState(s.server.db, s.charID, pkt.CampaignID)
 	if err != nil {
 		doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
 	bf.WriteUint16(uint16(len(stamps)))
-	required = campaignRequiredStamps(required)
-
-	if len(stamps) >= required && deadline.After(time.Now()) {
+	if ready {
 		bf.WriteUint16(2)
 	} else {
 		bf.WriteUint16(0)
@@ -187,32 +166,7 @@ func handleMsgMhfStateCampaign(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfApplyCampaign(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfApplyCampaign)
-	if s.server.db == nil {
-		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
-		return
-	}
-	// Check if the code exists, belongs to this campaign, and check if it's a multi-code
-	var multi bool
-	err := s.server.db.QueryRow(`SELECT multi FROM public.campaign_codes WHERE code = $1 AND campaign_id = $2`, pkt.Code, pkt.CampaignID).Scan(&multi)
-	if err != nil {
-		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
-		return
-	}
-
-	// Check if the code is already used
-	var exists bool
-	if multi {
-		err = s.server.db.QueryRow(`SELECT COUNT(*) > 0 FROM public.campaign_state WHERE code = $1 AND character_id = $2`, pkt.Code, s.charID).Scan(&exists)
-	} else {
-		err = s.server.db.QueryRow(`SELECT COUNT(*) > 0 FROM public.campaign_state WHERE code = $1`, pkt.Code).Scan(&exists)
-	}
-	if err != nil || exists {
-		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
-		return
-	}
-
-	_, err = s.server.db.Exec(`INSERT INTO public.campaign_state (code, campaign_id, character_id) VALUES ($1, $2, $3)`, pkt.Code, pkt.CampaignID, s.charID)
-	if err != nil {
+	if s.server.db == nil || applyCampaignCode(s.server.db, s.charID, pkt.CampaignID, pkt.Code) != nil {
 		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
@@ -227,52 +181,12 @@ func handleMsgMhfEnumerateItem(s *Session, p mhfpacket.MHFPacket) {
 	}
 	bf := byteframe.NewByteFrame()
 
-	var stamps, required, rewardType uint16
-	err := s.server.db.QueryRow(`SELECT COUNT(*) FROM campaign_state WHERE campaign_id = $1 AND character_id = $2`, pkt.CampaignID, s.charID).Scan(&stamps)
+	items, err := listCampaignRewards(s.server.db, s.charID, pkt.CampaignID)
 	if err != nil {
 		doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
-	err = s.server.db.QueryRow(`SELECT stamps, reward_type FROM campaigns WHERE id = $1`, pkt.CampaignID).Scan(&required, &rewardType)
-	if err != nil {
-		doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
-		return
-	}
-	required = uint16(campaignRequiredStamps(int(required)))
-
-	if stamps >= required {
-		var items []CampaignReward
-		if rewardType == 2 {
-			var exists int
-			err = s.server.db.QueryRow(`SELECT COUNT(*) FROM campaign_quest WHERE campaign_id = $1 AND character_id = $2`, pkt.CampaignID, s.charID).Scan(&exists)
-			if err != nil {
-				doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
-				return
-			}
-			if exists > 0 {
-				err = s.server.db.Select(&items, `
-					SELECT id, item_type, quantity, item_id, TO_TIMESTAMP(0) AS deadline FROM campaign_rewards
-					WHERE campaign_id = $1 AND item_type != 9
-					AND NOT EXISTS (SELECT 1 FROM campaign_rewards_claimed WHERE reward_id = campaign_rewards.id AND character_id = $2)
-				`, pkt.CampaignID, s.charID)
-			} else {
-				err = s.server.db.Select(&items, `
-					SELECT cr.id, cr.item_type, cr.quantity, cr.item_id, COALESCE(c.end_time, TO_TIMESTAMP(0)) AS deadline FROM campaign_rewards cr
-					JOIN campaigns c ON cr.campaign_id = c.id
-					WHERE campaign_id = $1 AND item_type = 9`, pkt.CampaignID)
-			}
-		} else {
-			err = s.server.db.Select(&items, `
-				SELECT id, item_type, quantity, item_id, TO_TIMESTAMP(0) AS deadline FROM campaign_rewards
-				WHERE campaign_id = $1
-				AND NOT EXISTS (SELECT 1 FROM campaign_rewards_claimed WHERE reward_id = campaign_rewards.id AND character_id = $2)
-			`, pkt.CampaignID, s.charID)
-		}
-		if err != nil {
-			doAckBufFail(s, pkt.AckHandle, make([]byte, 4))
-			return
-		}
-
+	if len(items) > 0 {
 		bf.WriteUint16(uint16(len(items)))
 		for _, item := range items {
 			bf.WriteUint32(item.ID)
@@ -283,11 +197,7 @@ func handleMsgMhfEnumerateItem(s *Session, p mhfpacket.MHFPacket) {
 			bf.WriteUint32(0)           //Unk5
 			bf.WriteUint32(uint32(item.Deadline.Unix()))
 		}
-		if len(items) == 0 {
-			doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
-		} else {
-			doAckBufSucceed(s, pkt.AckHandle, bf.Data())
-		}
+		doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 	} else {
 		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 4))
 	}
@@ -295,40 +205,18 @@ func handleMsgMhfEnumerateItem(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfAcquireItem(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireItem)
-	if s.server.db == nil {
+	if s.server.db == nil || claimCampaignRewards(s.server.db, s.charID, pkt.RewardIDs) != nil {
 		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
 		return
-	}
-	for _, id := range pkt.RewardIDs {
-		_, err := s.server.db.Exec(`INSERT INTO campaign_rewards_claimed (reward_id, character_id) VALUES ($1, $2)`, id, s.charID)
-		if err != nil {
-			doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
-			return
-		}
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
 
 func handleMsgMhfTransferItem(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfTransferItem)
-	if s.server.db == nil {
-		doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
+	if pkt.ItemType == 9 && (s.server.db == nil || completeCampaignQuest(s.server.db, s.charID, pkt.QuestID) != nil) {
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
 		return
-	}
-	if pkt.ItemType == 9 {
-		var campaignID uint32
-		err := s.server.db.QueryRow(`
-			SELECT ce.campaign_id FROM campaign_rewards ce
-			JOIN event_quests eq ON ce.item_id = eq.quest_id
-			WHERE eq.id = $1
-		`, pkt.QuestID).Scan(&campaignID)
-		if err == nil {
-			_, err = s.server.db.Exec(`INSERT INTO campaign_quest (campaign_id, character_id) VALUES ($1, $2)`, campaignID, s.charID)
-			if err != nil {
-				doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
-				return
-			}
-		}
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }

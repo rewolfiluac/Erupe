@@ -116,7 +116,9 @@ func (r *MailRepository) SetLocked(id int, locked bool) error {
 }
 
 // MarkItemReceived marks a mail's attached item as received.
-func (r *MailRepository) MarkItemReceived(id int) error {
-	_, err := r.db.Exec(`UPDATE mail SET attached_item_received = TRUE WHERE id = $1`, id)
-	return err
+func (r *MailRepository) MarkItemReceived(id int, recipientID uint32) error {
+	return requireOneRow(r.db.Exec(`
+		UPDATE mail SET attached_item_received=TRUE
+		WHERE id=$1 AND recipient_id=$2 AND NOT deleted AND NOT attached_item_received
+		  AND attached_item>0 AND attached_item_amount>0`, id, recipientID))
 }

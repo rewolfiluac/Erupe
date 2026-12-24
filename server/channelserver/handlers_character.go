@@ -151,6 +151,10 @@ func recoverFromBackups(s *Session, base *CharacterSaveData, charID uint32) (*Ch
 }
 
 func (save *CharacterSaveData) Save(s *Session) error {
+	return save.saveAtomic(s, nil)
+}
+
+func (save *CharacterSaveData) saveAtomic(s *Session, donation *guildDonation) error {
 	if save.decompSave == nil {
 		s.logger.Warn("No decompressed save data, skipping save",
 			zap.Uint32("charID", save.CharID),
@@ -187,6 +191,7 @@ func (save *CharacterSaveData) Save(s *Session) error {
 	// Build the atomic save params — character data, house data, hash, and
 	// optionally a backup snapshot, all in one transaction.
 	params := SaveAtomicParams{
+		Donation:      donation,
 		CharID:        save.CharID,
 		CompSave:      save.compSave,
 		Hash:          hash[:],

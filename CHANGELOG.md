@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Corrected the five Japanese ZZ HR reward thresholds and prevented stale GR values from unlocking G-rank rewards.
+- Enforced [claim limits and eligibility](./docs/reward-claims.md) for campaigns, festivals, guilds, mail, stamps, cafe benefits, boosts, gacha and exchanges.
 - Merged duplicate HR5 rewards while preserving claims. Gift delivery and claim history now commit together, including on a character's first warehouse use.
 - Prevented overlapping default and account courses from changing the rights bitmask sent to the client.
 - Exclude `docker/db-data/` from the Docker build context to prevent permission errors during Compose rebuilds.

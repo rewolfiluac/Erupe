@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"erupe-ce/common/byteframe"
+	"erupe-ce/common/mhfcourse"
 	"erupe-ce/common/mhfitem"
 	"erupe-ce/network/mhfpacket"
 )
@@ -97,6 +98,7 @@ func TestCheckWeeklyStamp_FirstCheck(t *testing.T) {
 	}
 	server.stampRepo = stampMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfCheckWeeklyStamp{
 		AckHandle: 100,
@@ -127,6 +129,7 @@ func TestCheckWeeklyStamp_WithinWeek(t *testing.T) {
 	}
 	server.stampRepo = stampMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfCheckWeeklyStamp{
 		AckHandle: 100,
@@ -154,6 +157,7 @@ func TestCheckWeeklyStamp_WeekRollover(t *testing.T) {
 	}
 	server.stampRepo = stampMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfCheckWeeklyStamp{
 		AckHandle: 100,
@@ -181,6 +185,7 @@ func TestCheckWeeklyStamp_GetTotalsError(t *testing.T) {
 	}
 	server.stampRepo = stampMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfCheckWeeklyStamp{
 		AckHandle: 100,
@@ -225,7 +230,9 @@ func TestExchangeWeeklyStamp_HL(t *testing.T) {
 	houseMock := newMockHouseRepoForItems()
 	server.stampRepo = stampMock
 	server.houseRepo = houseMock
+	stampMock.house = houseMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfExchangeWeeklyStamp{
 		AckHandle: 100,
@@ -267,7 +274,9 @@ func TestExchangeWeeklyStamp_EX(t *testing.T) {
 	houseMock := newMockHouseRepoForItems()
 	server.stampRepo = stampMock
 	server.houseRepo = houseMock
+	stampMock.house = houseMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfExchangeWeeklyStamp{
 		AckHandle: 100,
@@ -306,6 +315,7 @@ func TestExchangeWeeklyStamp_ExchangeError(t *testing.T) {
 	}
 	server.stampRepo = stampMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfExchangeWeeklyStamp{
 		AckHandle: 100,
@@ -375,7 +385,9 @@ func TestExchangeWeeklyStamp_Yearly(t *testing.T) {
 	houseMock := newMockHouseRepoForItems()
 	server.stampRepo = stampMock
 	server.houseRepo = houseMock
+	stampMock.house = houseMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfExchangeWeeklyStamp{
 		AckHandle:    100,

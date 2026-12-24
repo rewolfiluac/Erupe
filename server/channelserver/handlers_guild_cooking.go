@@ -103,7 +103,8 @@ func handleMsgMhfGuildHuntdata(s *Session, p mhfpacket.MHFPacket) {
 	switch pkt.Operation {
 	case 0: // Acquire
 		if err := s.server.guildRepo.ClaimHuntBox(s.charID, TimeAdjusted()); err != nil {
-			s.logger.Error("Failed to update guild hunt box claimed time", zap.Error(err))
+			doAckBufFail(s, pkt.AckHandle, nil)
+			return
 		}
 	case 1: // Enumerate
 		bf.WriteUint8(0) // Entries
@@ -123,7 +124,7 @@ func handleMsgMhfGuildHuntdata(s *Session, p mhfpacket.MHFPacket) {
 		}
 	case 2: // Check
 		guild, err := s.server.guildRepo.GetByCharID(s.charID)
-		if err == nil {
+		if err == nil && guild != nil {
 			count, err := s.server.guildRepo.CountGuildKills(guild.ID, s.charID)
 			if err == nil && count > 0 {
 				bf.WriteBool(true)

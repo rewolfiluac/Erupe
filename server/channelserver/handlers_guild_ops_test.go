@@ -800,9 +800,9 @@ func TestDonateRP_Type0_RankRP(t *testing.T) {
 	server.guildRepo = guildMock
 	session := createMockSession(1, server)
 
-	result := handleDonateRP(session, 5, guildMock.guild, 0)
-	if len(result) != 4 {
-		t.Errorf("Expected 4 bytes, got %d", len(result))
+	_, err := handleDonateRP(session, 5, guildMock.guild, 0)
+	if err == nil {
+		t.Error("accepted donation without saved RP")
 	}
 }
 
@@ -819,9 +819,9 @@ func TestDonateRP_Type1_EventRP(t *testing.T) {
 	server.guildRepo = guildMock
 	session := createMockSession(1, server)
 
-	result := handleDonateRP(session, 10, guildMock.guild, 1)
-	if len(result) != 4 {
-		t.Errorf("Expected 4 bytes, got %d", len(result))
+	_, err := handleDonateRP(session, 10, guildMock.guild, 1)
+	if err == nil {
+		t.Error("accepted donation without saved RP")
 	}
 }
 
@@ -838,9 +838,9 @@ func TestDonateRP_Type2_RoomRP_NoReset(t *testing.T) {
 	server.guildRepo = guildMock
 	session := createMockSession(1, server)
 
-	result := handleDonateRP(session, 5, guildMock.guild, 2) // 0+5 < 30, no reset
-	if len(result) != 4 {
-		t.Errorf("Expected 4 bytes, got %d", len(result))
+	_, err := handleDonateRP(session, 5, guildMock.guild, 2) // 0+5 < 30, no reset
+	if err == nil {
+		t.Error("accepted donation without saved RP")
 	}
 }
 
@@ -854,8 +854,8 @@ func TestDonateRP_SaveDataError(t *testing.T) {
 	server.guildRepo = guildMock
 	session := createMockSession(1, server)
 
-	result := handleDonateRP(session, 5, guildMock.guild, 0)
-	if len(result) != 4 {
-		t.Errorf("Expected 4 bytes on error, got %d", len(result))
+	_, err := handleDonateRP(session, 5, guildMock.guild, 0)
+	if err == nil {
+		t.Error("accepted donation without saved RP")
 	}
 }

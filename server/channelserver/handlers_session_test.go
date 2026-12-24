@@ -1673,15 +1673,13 @@ func TestLogoutPlayer_WithCafeCourse(t *testing.T) {
 	charRepo.ints["time_played"] = 0
 	charRepo.loadSaveDataData = nil
 
+	cafe := &mockCafeRepo{}
+	server.cafeRepo = cafe
 	session, _ := setupLogoutSession(42, server)
-	session.courses = []mhfcourse.Course{{ID: 30}} // cafe course
-
+	session.courses = []mhfcourse.Course{{ID: 30}}
 	logoutPlayer(session)
-
-	// With cafe course, cafe_time should be adjusted
-	if charRepo.ints["cafe_time"] == 0 {
-		// Session was 60 seconds, so cafe_time should be ~60
-		t.Log("cafe_time was not adjusted (may be zero if session time was very short)")
+	if cafe.seconds <= 0 || cafe.seconds > 61 {
+		t.Errorf("unexpected cafe session length %d", cafe.seconds)
 	}
 }
 

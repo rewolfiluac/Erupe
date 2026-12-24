@@ -780,6 +780,8 @@ func TestHandleMsgMhfUpdateEtcPoint(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := createMockServer()
+			srv.erupeConfig.GameplayOptions.DailyQuestAllowance = 3
+			srv.erupeConfig.GameplayOptions.BonusQuestAllowance = 5
 			charRepo := newMockCharacterRepo()
 			srv.charRepo = charRepo
 			s := createMockSession(100, srv)
@@ -828,7 +830,7 @@ func TestHandleMsgMhfUpdateEtcPoint_NegativeDelta(t *testing.T) {
 	}
 }
 
-func TestHandleMsgMhfUpdateEtcPoint_ClampToZero(t *testing.T) {
+func TestHandleMsgMhfUpdateEtcPoint_RejectOverdraft(t *testing.T) {
 	srv := createMockServer()
 	charRepo := newMockCharacterRepo()
 	charRepo.ints["bonus_quests"] = 3
@@ -844,8 +846,8 @@ func TestHandleMsgMhfUpdateEtcPoint_ClampToZero(t *testing.T) {
 		t.Fatal("No response packet queued")
 	}
 
-	if charRepo.ints["bonus_quests"] != 0 {
-		t.Errorf("Expected bonus_quests=0, got %d", charRepo.ints["bonus_quests"])
+	if charRepo.ints["bonus_quests"] != 3 {
+		t.Errorf("Expected bonus_quests=3, got %d", charRepo.ints["bonus_quests"])
 	}
 }
 

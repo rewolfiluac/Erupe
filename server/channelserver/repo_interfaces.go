@@ -11,7 +11,9 @@ import (
 type CharacterRepo interface {
 	LoadColumn(charID uint32, column string) ([]byte, error)
 	SaveColumn(charID uint32, column string, data []byte) error
+	ConsumeGachaItems(charID uint32, expected, rest []byte) error
 	ReadInt(charID uint32, column string) (int, error)
+	AddKouryouPoints(charID, amount, requiredGR uint32) (int, error)
 	AdjustInt(charID uint32, column string, delta int) (int, error)
 	GetName(charID uint32) (string, error)
 	GetUserID(charID uint32) (uint32, error)
@@ -27,8 +29,9 @@ type CharacterRepo interface {
 	ReadString(charID uint32, column string) (string, error)
 	LoadColumnWithDefault(charID uint32, column string, defaultVal []byte) ([]byte, error)
 	SetDeleted(charID uint32) error
-	UpdateDailyCafe(charID uint32, dailyTime time.Time, bonusQuests, dailyQuests uint32) error
+	ClaimDailyCafe(charID uint32, next time.Time, bonusQuests, dailyQuests uint32, points, limit int) (bool, error)
 	ResetDailyQuests(charID uint32) error
+	AdjustEtcPoint(charID uint32, pointType uint8, delta int16, allowance uint32) error
 	ReadEtcPoints(charID uint32) (bonusQuests, dailyQuests, promoPoints uint32, err error)
 	ResetCafeTime(charID uint32, cafeReset time.Time) error
 	UpdateGuildPostChecked(charID uint32) error
@@ -82,7 +85,7 @@ type GuildRepo interface {
 	SetPugiOutfits(guildID uint32, outfits uint32) error
 	SetRecruiter(charID uint32, allowed bool) error
 	AddMemberDailyRP(charID uint32, amount uint16) error
-	ExchangeEventRP(guildID uint32, amount uint16) (uint32, error)
+	ExchangeEventRP(guildID, charID uint32, amount uint16) (uint32, error)
 	AddRankRP(guildID uint32, amount uint16) error
 	AddEventRP(guildID uint32, amount uint16) error
 	GetRoomRP(guildID uint32) (uint16, error)
@@ -111,10 +114,8 @@ type GuildRepo interface {
 	GetPendingHunt(charID uint32) (*TreasureHunt, error)
 	ListGuildHunts(guildID, charID uint32) ([]*TreasureHunt, error)
 	CreateHunt(guildID, hostID, destination, level uint32, huntData []byte, catsUsed string) error
-	AcquireHunt(huntID uint32) error
-	RegisterHuntReport(huntID, charID uint32) error
-	CollectHunt(huntID uint32) error
-	ClaimHuntReward(huntID, charID uint32) error
+	AcquireHunt(huntID, charID uint32) error
+	OperateHuntReport(huntID, charID uint32, action HuntReportAction, after time.Time) error
 	ListMeals(guildID uint32) ([]*GuildMeal, error)
 	CreateMeal(guildID, mealID, level uint32, createdAt time.Time) (uint32, error)
 	UpdateMeal(mealID, newMealID, level uint32, createdAt time.Time) error
@@ -133,16 +134,12 @@ type GuildRepo interface {
 // UserRepo defines the contract for user account data access.
 type UserRepo interface {
 	GetGachaPoints(userID uint32) (fp, premium, trial uint32, err error)
-	GetTrialCoins(userID uint32) (uint16, error)
-	DeductTrialCoins(userID uint32, amount uint32) error
-	DeductPremiumCoins(userID uint32, amount uint32) error
+	SpendGachaCoins(userID, trial, premium uint32) error
 	AddPremiumCoins(userID uint32, amount uint32) error
 	AddTrialCoins(userID uint32, amount uint32) error
-	DeductFrontierPoints(userID uint32, amount uint32) error
 	AddFrontierPoints(userID uint32, amount uint32) error
 	AdjustFrontierPointsDeduct(userID uint32, amount int) (uint32, error)
 	AdjustFrontierPointsCredit(userID uint32, amount int) (uint32, error)
-	AddFrontierPointsFromGacha(userID uint32, gachaID uint32, entryType uint8) error
 	GetRights(userID uint32) (uint32, error)
 	SetRights(userID uint32, rights uint32) error
 	IsOp(userID uint32) (bool, error)
@@ -168,19 +165,21 @@ type UserRepo interface {
 	SetLanguage(userID uint32, lang string) error
 }
 
-// GachaRepo defines the contract for gacha system data access.
-type GachaRepo interface {
-	GetEntryForTransaction(gachaID uint32, rollID uint8) (itemType uint8, itemNumber uint16, rolls int, err error)
+type gachaDrawRepo interface {
 	GetRewardPool(gachaID uint32) ([]GachaEntry, error)
 	GetItemsForEntry(entryID uint32) ([]GachaItem, error)
 	GetGuaranteedItems(rollType uint8, gachaID uint32) ([]GachaItem, error)
-	GetStepupStep(gachaID uint32, charID uint32) (uint8, error)
 	GetStepupWithTime(gachaID uint32, charID uint32) (uint8, time.Time, error)
 	HasEntryType(gachaID uint32, entryType uint8) (bool, error)
 	DeleteStepup(gachaID uint32, charID uint32) error
 	InsertStepup(gachaID uint32, step uint8, charID uint32) error
 	GetBoxEntryIDs(gachaID uint32, charID uint32) ([]uint32, error)
 	InsertBoxEntry(gachaID uint32, entryID uint32, charID uint32) error
+}
+
+type GachaRepo interface {
+	gachaDrawRepo
+	Draw(req gachaPlay, draw drawGacha) error
 	DeleteBoxEntries(gachaID uint32, charID uint32) error
 	ListShop() ([]Gacha, error)
 	GetShopType(shopID uint32) (int, error)
@@ -224,7 +223,8 @@ type FestaRepo interface {
 	VoteTrial(charID uint32, trialID uint32) error
 	RegisterGuild(guildID uint32, team string) error
 	SubmitSouls(charID, guildID uint32, souls []uint16) error
-	ClaimPrize(prizeID uint32, charID uint32) error
+	Progress(player festaPlayer) (festaProgress, error)
+	ClaimPrize(player festaPlayer, claim festaClaim) error
 	ListPrizes(charID uint32, prizeType string) ([]Prize, error)
 }
 
@@ -258,15 +258,14 @@ type MailRepo interface {
 	MarkRead(id int) error
 	MarkDeleted(id int) error
 	SetLocked(id int, locked bool) error
-	MarkItemReceived(id int) error
+	MarkItemReceived(id int, recipientID uint32) error
 }
 
 // StampRepo defines the contract for stamp card data access.
 type StampRepo interface {
-	GetChecked(charID uint32, stampType string) (time.Time, error)
+	StampCard(charID uint32, delta uint16) (stampcardResult, error)
+	CheckWeekly(charID uint32, kind string) (total, redeemed uint16, updated bool, err error)
 	Init(charID uint32, now time.Time) error
-	SetChecked(charID uint32, stampType string, now time.Time) error
-	IncrementTotal(charID uint32, stampType string) error
 	GetTotals(charID uint32, stampType string) (total, redeemed uint16, err error)
 	ExchangeYearly(charID uint32) (total, redeemed uint16, err error)
 	Exchange(charID uint32, stampType string) (total, redeemed uint16, err error)
@@ -294,9 +293,9 @@ type SessionRepo interface {
 type EventRepo interface {
 	GetFeatureWeapon(startTime time.Time) (activeFeature, error)
 	InsertFeatureWeapon(startTime time.Time, features uint32) error
-	GetLoginBoosts(charID uint32) ([]loginBoost, error)
-	InsertLoginBoost(charID uint32, weekReq uint8, expiration, reset time.Time) error
-	UpdateLoginBoost(charID uint32, weekReq uint8, expiration, reset time.Time) error
+	GetLoginBoosts(charID uint32) ([]loginBoost, time.Time, error)
+	HasActiveLoginBoost(charID uint32, now time.Time) (bool, error)
+	ActivateBoost(charID uint32, week uint8, duration time.Duration) (time.Time, error)
 	GetEventQuests() ([]EventQuest, error)
 	UpdateEventQuestStartTimes(updates []EventQuestUpdate) error
 }
@@ -313,18 +312,17 @@ type AchievementRepo interface {
 // ShopRepo defines the contract for shop data access.
 type ShopRepo interface {
 	GetShopItems(shopType uint8, shopID uint32, charID uint32) ([]ShopItem, error)
-	RecordPurchase(charID, shopItemID, quantity uint32) error
-	GetFpointItem(tradeID uint32) (quantity, fpoints int, err error)
+	RecordPurchases(charID uint32, purchases []shopPurchase) error
+	GetFpointItem(tradeID uint32, itemType, itemID uint16, buy bool) (quantity, fpoints int, err error)
 	GetFpointExchangeList() ([]FPointExchange, error)
 }
 
 // CafeRepo defines the contract for cafe bonus data access.
 type CafeRepo interface {
-	ResetAccepted(charID uint32) error
+	Duration(charID uint32, addSeconds int64) (int64, time.Time, error)
 	GetBonuses(charID uint32) ([]CafeBonus, error)
 	GetClaimable(charID uint32, elapsedSec int64) ([]CafeBonus, error)
-	GetBonusItem(bonusID uint32) (itemType, quantity uint32, err error)
-	AcceptBonus(bonusID, charID uint32) error
+	ClaimBonuses(charID uint32, ids []uint32, elapsedSec int64, limit int) error
 }
 
 // GoocooRepo defines the contract for goocoo (pet) data access.

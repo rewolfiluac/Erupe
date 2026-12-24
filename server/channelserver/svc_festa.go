@@ -3,6 +3,8 @@ package channelserver
 import (
 	"time"
 
+	cfg "erupe-ce/config"
+
 	"go.uber.org/zap"
 )
 
@@ -57,4 +59,40 @@ func (svc *FestaService) SubmitSouls(charID, guildID uint32, souls []uint16) err
 		return nil
 	}
 	return svc.festaRepo.SubmitSouls(charID, guildID, souls)
+}
+
+type festaPlayer struct {
+	charID         uint32
+	override       int
+	defaultCourses []uint16
+	mode           cfg.Mode
+}
+
+type festaClaim struct {
+	kind                      string
+	prizeID, eventID, guildID uint32
+}
+
+type festaProgress struct {
+	eventID, guildID              uint32
+	tier                          uint32
+	enrolling, hunting, rewarding bool
+	course, officer, registered   bool
+	personal, total               uint32
+	claimed                       bool
+}
+
+func (f festaProgress) canClaimMain() bool {
+	return f.rewarding && f.registered && f.course && f.personal > 0 && !f.claimed
+}
+
+func festaTier(mode cfg.Mode, hr, gr uint16) uint32 {
+	const zzHR5 = 299
+	if gr > 0 {
+		return 3
+	}
+	if (mode >= cfg.G10 && hr >= zzHR5) || (mode < cfg.G10 && hr >= 100) {
+		return 2
+	}
+	return 1
 }

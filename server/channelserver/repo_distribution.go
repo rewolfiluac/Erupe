@@ -63,7 +63,7 @@ func (r *DistributionRepository) Claim(req DistributionClaim, prepare func(distr
 
 	var offer distributionOffer
 	err = tx.QueryRow(`
-		SELECT COALESCE(c.hr, 0), COALESCE(c.gr, 0), u.rights
+		SELECT COALESCE(c.hr, 0), `+rewardGRSQL+`, u.rights
 		FROM users u JOIN characters c ON c.user_id = u.id
 		WHERE u.id = $1 AND c.id = $2 AND NOT c.deleted
 		FOR UPDATE OF u, c`, req.UserID, req.CharID).Scan(&offer.hr, &offer.gr, &offer.rights)

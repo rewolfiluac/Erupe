@@ -265,7 +265,7 @@ func TestHandleMsgMhfPlayNormalGacha_Success(t *testing.T) {
 	}
 
 	// Verify gacha items were stored
-	if charRepo.columns["gacha_items"] == nil {
+	if gachaRepo.pending == nil {
 		t.Error("Expected gacha items to be saved")
 	}
 }
@@ -373,13 +373,12 @@ func TestHandleMsgMhfGetStepupStatus_StaleStep(t *testing.T) {
 	pkt := &mhfpacket.MsgMhfGetStepupStatus{AckHandle: 100, GachaID: 1}
 	handleMsgMhfGetStepupStatus(session, pkt)
 
-	if !gachaRepo.deletedStepup {
-		t.Error("Expected stale stepup to be deleted")
-	}
-
 	select {
-	case <-session.sendPackets:
-		// success
+	case p := <-session.sendPackets:
+		_, code, body := parseAckBufData(t, p.data)
+		if code != 0 || len(body) != 5 || body[0] != 0 {
+			t.Fatalf("expected initial step, code %d body %v", code, body)
+		}
 	default:
 		t.Error("No response packet queued")
 	}
@@ -421,13 +420,12 @@ func TestHandleMsgMhfGetStepupStatus_NoEntryType(t *testing.T) {
 	pkt := &mhfpacket.MsgMhfGetStepupStatus{AckHandle: 100, GachaID: 1}
 	handleMsgMhfGetStepupStatus(session, pkt)
 
-	if !gachaRepo.deletedStepup {
-		t.Error("Expected stepup to be reset when no entry type")
-	}
-
 	select {
-	case <-session.sendPackets:
-		// success
+	case p := <-session.sendPackets:
+		_, code, body := parseAckBufData(t, p.data)
+		if code != 0 || len(body) != 5 || body[0] != 0 {
+			t.Fatalf("expected initial step, code %d body %v", code, body)
+		}
 	default:
 		t.Error("No response packet queued")
 	}
@@ -610,13 +608,8 @@ func TestGetRandomEntries_BoxMoreRollsThanEntries(t *testing.T) {
 	entries := []GachaEntry{
 		{ID: 1, Weight: 50},
 	}
-	result, err := getRandomEntries(entries, 5, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Should clamp to available entries instead of panicking
-	if len(result) != 1 {
-		t.Errorf("Expected 1 entry (clamped), got %d", len(result))
+	if _, err := getRandomEntries(entries, 5, true); err == nil {
+		t.Error("accepted five rolls with only one prize remaining")
 	}
 }
 

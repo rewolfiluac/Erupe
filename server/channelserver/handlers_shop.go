@@ -1,6 +1,8 @@
 package channelserver
 
 import (
+	"math"
+
 	"erupe-ce/common/byteframe"
 	ps "erupe-ce/common/pascalstring"
 	cfg "erupe-ce/config"
@@ -235,17 +237,26 @@ func handleMsgMhfEnumerateShop(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfAcquireExchangeShop(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireExchangeShop)
+	if len(pkt.RawDataPayload) < 2 {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
+	}
 	bf := byteframe.NewByteFrameFromBytes(pkt.RawDataPayload)
 	exchanges := int(bf.ReadUint16())
-	for i := 0; i < exchanges; i++ {
-		itemHash := bf.ReadUint32()
-		if itemHash == 0 {
-			continue
+	if len(pkt.RawDataPayload) != 2+8*exchanges {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
+	}
+	purchases := make([]shopPurchase, 0, exchanges)
+	for range exchanges {
+		item := shopPurchase{ID: bf.ReadUint32(), Quantity: bf.ReadUint32()}
+		if item.ID != 0 {
+			purchases = append(purchases, item)
 		}
-		buyCount := bf.ReadUint32()
-		if err := s.server.shopRepo.RecordPurchase(s.charID, itemHash, buyCount); err != nil {
-			s.logger.Error("Failed to update shop item purchase count", zap.Error(err))
-		}
+	}
+	if err := s.server.shopRepo.RecordPurchases(s.charID, purchases); err != nil {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, []byte{0x00, 0x00, 0x00, 0x00})
 }
@@ -262,8 +273,8 @@ type FPointExchange struct {
 
 func handleMsgMhfExchangeFpoint2Item(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfExchangeFpoint2Item)
-	quantity, itemValue, err := s.server.shopRepo.GetFpointItem(pkt.TradeID)
-	if err != nil {
+	quantity, itemValue, err := s.server.shopRepo.GetFpointItem(pkt.TradeID, pkt.ItemType, pkt.ItemId, true)
+	if err != nil || pkt.Quantity == 0 || quantity <= 0 || itemValue <= 0 || int64(pkt.Quantity)*int64(quantity)*int64(itemValue) > math.MaxInt32 {
 		s.logger.Error("Failed to read fpoint item cost", zap.Error(err))
 		doAckSimpleFail(s, pkt.AckHandle, nil)
 		return
@@ -282,8 +293,8 @@ func handleMsgMhfExchangeFpoint2Item(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfExchangeItem2Fpoint(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfExchangeItem2Fpoint)
-	quantity, itemValue, err := s.server.shopRepo.GetFpointItem(pkt.TradeID)
-	if err != nil {
+	quantity, itemValue, err := s.server.shopRepo.GetFpointItem(pkt.TradeID, pkt.ItemType, pkt.ItemId, false)
+	if err != nil || pkt.Quantity == 0 || quantity <= 0 || itemValue <= 0 || int(pkt.Quantity)%quantity != 0 {
 		s.logger.Error("Failed to read fpoint item value", zap.Error(err))
 		doAckSimpleFail(s, pkt.AckHandle, nil)
 		return

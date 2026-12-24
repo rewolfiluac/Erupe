@@ -60,8 +60,10 @@ func TestRepoShopGetShopItems(t *testing.T) {
 func TestRepoShopRecordPurchaseInsertAndUpdate(t *testing.T) {
 	repo, db, charID := setupShopRepo(t)
 
+	db.MustExec("INSERT INTO shop_items (id) VALUES (1)")
+
 	// First purchase inserts a new row
-	if err := repo.RecordPurchase(charID, 1, 3); err != nil {
+	if err := repo.RecordPurchases(charID, []shopPurchase{{ID: 1, Quantity: 3}}); err != nil {
 		t.Fatalf("RecordPurchase (insert) failed: %v", err)
 	}
 
@@ -74,7 +76,7 @@ func TestRepoShopRecordPurchaseInsertAndUpdate(t *testing.T) {
 	}
 
 	// Second purchase updates (adds to) the existing row
-	if err := repo.RecordPurchase(charID, 1, 2); err != nil {
+	if err := repo.RecordPurchases(charID, []shopPurchase{{ID: 1, Quantity: 2}}); err != nil {
 		t.Fatalf("RecordPurchase (update) failed: %v", err)
 	}
 
@@ -93,7 +95,7 @@ func TestRepoShopGetFpointItem(t *testing.T) {
 		t.Fatalf("Setup failed: %v", err)
 	}
 
-	quantity, fpoints, err := repo.GetFpointItem(1)
+	quantity, fpoints, err := repo.GetFpointItem(1, 1, 100, true)
 	if err != nil {
 		t.Fatalf("GetFpointItem failed: %v", err)
 	}

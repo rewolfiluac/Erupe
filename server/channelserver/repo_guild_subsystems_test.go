@@ -193,14 +193,17 @@ func TestClearTreasureHunt(t *testing.T) {
 	repo := NewGuildRepository(db)
 
 	// Create and register a hunt.
-	if err := repo.CreateHunt(guildID, charID, 7, 1, []byte{}, ""); err != nil {
+	if err := repo.CreateHunt(guildID, charID, 7, 2, []byte{}, ""); err != nil {
 		t.Fatalf("CreateHunt failed: %v", err)
 	}
 	hunt, err := repo.GetPendingHunt(charID)
 	if err != nil || hunt == nil {
 		t.Fatalf("GetPendingHunt failed or nil: %v", err)
 	}
-	if err := repo.RegisterHuntReport(hunt.HuntID, charID); err != nil {
+	if err := repo.AcquireHunt(hunt.HuntID, charID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.OperateHuntReport(hunt.HuntID, charID, registerHunt, time.Time{}); err != nil {
 		t.Fatalf("RegisterHuntReport failed: %v", err)
 	}
 

@@ -193,18 +193,13 @@ func TestHandleMsgMhfStartBoostTime_Enabled(t *testing.T) {
 	server := createMockServer()
 	server.erupeConfig.GameplayOptions.DisableBoostTime = false
 	server.erupeConfig.GameplayOptions.BoostTimeDuration = 3600
-	charMock := newMockCharacterRepo()
-	server.charRepo = charMock
+	events := &mockEventRepo{}
+	server.eventRepo = events
 	session := createMockSession(1, server)
-
+	session.courses = []mhfcourse.Course{{ID: 26}}
 	pkt := &mhfpacket.MsgMhfStartBoostTime{AckHandle: 100}
-
 	handleMsgMhfStartBoostTime(session, pkt)
-
-	savedTime, ok := charMock.times["boost_time"]
-	if !ok {
-		t.Fatal("boost_time should be saved")
-	}
+	savedTime := events.activatedUntil
 	if savedTime.Before(time.Now()) {
 		t.Error("boost_time should be in the future")
 	}
@@ -226,6 +221,7 @@ func TestHandleMsgMhfGetBoostTimeLimit(t *testing.T) {
 	charMock.times["boost_time"] = future
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	pkt := &mhfpacket.MsgMhfGetBoostTimeLimit{AckHandle: 100}
 
@@ -255,6 +251,7 @@ func TestHandleMsgMhfGetBoostTimeLimit_NoBoost(t *testing.T) {
 	charMock.readErr = errNotFound
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	pkt := &mhfpacket.MsgMhfGetBoostTimeLimit{AckHandle: 100}
 
@@ -282,6 +279,7 @@ func TestHandleMsgMhfGetBoostRight_Active(t *testing.T) {
 	charMock.times["boost_time"] = time.Now().Add(1 * time.Hour) // Future = active
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	pkt := &mhfpacket.MsgMhfGetBoostRight{AckHandle: 100}
 
@@ -303,6 +301,7 @@ func TestHandleMsgMhfGetBoostRight_Expired(t *testing.T) {
 	charMock.times["boost_time"] = time.Now().Add(-1 * time.Hour) // Past = expired
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	pkt := &mhfpacket.MsgMhfGetBoostRight{AckHandle: 100}
 
@@ -324,6 +323,7 @@ func TestHandleMsgMhfGetBoostRight_NoRecord(t *testing.T) {
 	charMock.readErr = errNotFound
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	pkt := &mhfpacket.MsgMhfGetBoostRight{AckHandle: 100}
 
@@ -607,6 +607,7 @@ func TestHandleMsgMhfGetBoostTimeLimit_DisableBoostTime(t *testing.T) {
 	charMock.times["boost_time"] = time.Now().Add(1 * time.Hour)
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	handleMsgMhfGetBoostTimeLimit(session, &mhfpacket.MsgMhfGetBoostTimeLimit{AckHandle: 100})
 
@@ -630,6 +631,7 @@ func TestHandleMsgMhfGetBoostTimeLimit_PastBoostTime(t *testing.T) {
 	charMock.times["boost_time"] = time.Date(1906, 1, 1, 0, 0, 0, 0, time.UTC)
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	handleMsgMhfGetBoostTimeLimit(session, &mhfpacket.MsgMhfGetBoostTimeLimit{AckHandle: 100})
 
@@ -648,6 +650,7 @@ func TestHandleMsgMhfGetBoostRight_DisableBoostTime(t *testing.T) {
 	charMock.times["boost_time"] = time.Now().Add(1 * time.Hour)
 	server.charRepo = charMock
 	session := createMockSession(1, server)
+	session.courses = []mhfcourse.Course{{ID: 26}}
 
 	handleMsgMhfGetBoostRight(session, &mhfpacket.MsgMhfGetBoostRight{AckHandle: 100})
 

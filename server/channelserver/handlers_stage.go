@@ -42,6 +42,9 @@ func doStageTransfer(s *Session, ackHandle uint32, stageID string) {
 
 	// Save our new stage pointer.
 	s.Lock()
+	if len(stageID) >= 5 && stageID[3:5] == "Qs" && s.stage != stage {
+		s.questStampReady = true
+	}
 	s.stage = stage
 	s.Unlock()
 

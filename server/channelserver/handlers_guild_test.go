@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"erupe-ce/common/mhfcourse"
 	cfg "erupe-ce/config"
 	"erupe-ce/network/mhfpacket"
 )
@@ -893,6 +894,7 @@ func TestCheckMonthlyItem_ClaimedLastMonth(t *testing.T) {
 	}
 	server.stampRepo = stampMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfCheckMonthlyItem{AckHandle: 100, Type: 1}
 	handleMsgMhfCheckMonthlyItem(session, pkt)
@@ -1090,6 +1092,7 @@ func TestAcquireMonthlyItem_MarksAsClaimed(t *testing.T) {
 	stampMock := &mockStampRepoForItems{}
 	server.stampRepo = stampMock
 	session := createMockSession(1, server)
+	session.courses, _ = mhfcourse.GetCourseStruct(12, nil)
 
 	pkt := &mhfpacket.MsgMhfAcquireMonthlyItem{AckHandle: 100, Unk0: 2}
 	handleMsgMhfAcquireMonthlyItem(session, pkt)

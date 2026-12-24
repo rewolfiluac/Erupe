@@ -3,6 +3,9 @@ package channelserver
 import (
 	"context"
 	"database/sql"
+	"errors"
+
+	"erupe-ce/common/mhfcourse"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -60,7 +63,7 @@ func (r *FestaRepository) InsertEvent(startTime uint32) error {
 // GetFestaEvents returns all festa events (id and start_time as epoch).
 func (r *FestaRepository) GetFestaEvents() ([]FestaEvent, error) {
 	var events []FestaEvent
-	rows, err := r.db.Queryx("SELECT id, (EXTRACT(epoch FROM start_time)::int) as start_time FROM events WHERE event_type='festa'")
+	rows, err := r.db.Queryx("SELECT id, (EXTRACT(epoch FROM start_time)::int) as start_time FROM events WHERE event_type='festa' ORDER BY start_time,id")
 	if err != nil {
 		return nil, err
 	}
@@ -176,8 +179,20 @@ func (r *FestaRepository) VoteTrial(charID uint32, trialID uint32) error {
 
 // RegisterGuild registers a guild for a festa team.
 func (r *FestaRepository) RegisterGuild(guildID uint32, team string) error {
-	_, err := r.db.Exec("INSERT INTO festa_registrations VALUES ($1, $2)", guildID, team)
-	return err
+	tx, err := r.db.BeginTxx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id uint32
+	if err = tx.Get(&id, "SELECT id FROM guilds WHERE id=$1 FOR UPDATE", guildID); err != nil {
+		return err
+	}
+	if err = requireOneRow(tx.Exec(`INSERT INTO festa_registrations(guild_id,team)
+        SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM festa_registrations WHERE guild_id=$1)`, id, team)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SubmitSouls records soul submissions for a character within a transaction.
@@ -197,32 +212,118 @@ func (r *FestaRepository) SubmitSouls(charID, guildID uint32, souls []uint16) er
 	return tx.Commit()
 }
 
-// ClaimPrize records that a character has claimed a festa prize.
-func (r *FestaRepository) ClaimPrize(prizeID uint32, charID uint32) error {
-	_, err := r.db.Exec("INSERT INTO public.festa_prizes_accepted VALUES ($1, $2)", prizeID, charID)
-	return err
+// Progress and the final claim share the same round, course and soul rules.
+func (r *FestaRepository) Progress(player festaPlayer) (festaProgress, error) {
+	return readFestaProgress(r.db, player)
+}
+
+func readFestaProgress(db sqlx.Queryer, player festaPlayer) (festaProgress, error) {
+	var f festaProgress
+	if player.override == 0 {
+		return f, sql.ErrNoRows
+	}
+	var start uint32
+	err := db.QueryRowx(`SELECT id,EXTRACT(epoch FROM start_time)::bigint FROM events
+        WHERE event_type='festa' ORDER BY start_time DESC,id DESC LIMIT 1 FOR SHARE`).Scan(&f.eventID, &start)
+	if player.override >= 1 && player.override <= 3 {
+		if errors.Is(err, sql.ErrNoRows) {
+			f.eventID = festaIDSentinel
+			err = nil
+		}
+		start = debugFestaStart(uint32(player.override))
+	}
+	if err != nil {
+		return f, err
+	}
+	times := festaTimestamps(start)
+	now := uint32(TimeAdjusted().Unix())
+	f.enrolling = times[0] <= now && now < times[1]
+	f.hunting = times[1] <= now && now < times[2]
+	f.rewarding = times[3] <= now && now < times[4]
+
+	var rights uint32
+	var hr, gr uint16
+	var member GuildMember
+	err = db.QueryRowx(`SELECT gc.guild_id, u.rights, COALESCE(c.hr,0), `+rewardGRSQL+`, g.leader_id=c.id,gc.order_index,
+        EXISTS(SELECT 1 FROM festa_registrations r WHERE r.guild_id=gc.guild_id AND r.team IN ('blue','red')),
+        EXISTS(SELECT 1 FROM festa_prizes_accepted a WHERE a.character_id=c.id AND a.prize_id=0)
+        FROM characters c JOIN users u ON u.id=c.user_id
+        JOIN guild_characters gc ON gc.character_id=c.id JOIN guilds g ON g.id=gc.guild_id
+        WHERE c.id=$1 AND NOT c.deleted AND NOT EXISTS (
+            SELECT 1 FROM guild_applications ga WHERE ga.guild_id=g.id AND ga.character_id=c.id AND ga.application_type='applied'
+        ) FOR SHARE OF gc,u,c`, player.charID).Scan(&f.guildID, &rights, &hr, &gr, &member.IsLeader, &member.OrderIndex, &f.registered, &f.claimed)
+	if err != nil {
+		return f, err
+	}
+	f.officer = member.IsLeader || member.IsSubLeader()
+	f.tier = festaTier(player.mode, hr, gr)
+	courses, _ := mhfcourse.GetCourseStruct(rights, player.defaultCourses)
+	f.course = mhfcourse.CourseExists(2, courses) || mhfcourse.CourseExists(27, courses) ||
+		mhfcourse.CourseExists(26, courses) || mhfcourse.CourseExists(9, courses) || mhfcourse.CourseExists(30, courses)
+	err = db.QueryRowx(`SELECT COALESCE(SUM(souls) FILTER (WHERE character_id=$1),0),COALESCE(SUM(souls),0)
+        FROM festa_submissions WHERE guild_id=$2 AND timestamp>=to_timestamp($3) AND timestamp<to_timestamp($4)`,
+		player.charID, f.guildID, times[1], times[2]).Scan(&f.personal, &f.total)
+	return f, err
+}
+
+const festaPrizeAcceptedSQL = `EXISTS (
+    SELECT 1 FROM festa_prizes_accepted a JOIN festa_prizes prev ON prev.id=a.prize_id
+    WHERE a.character_id=$1 AND (prev.id=p.id OR
+        (prev.type=p.type AND prev.souls_req=p.souls_req AND prev.tier<>p.tier))
+)`
+
+// A separate statement after the lock sees any previous claimant's commit.
+// The main prize uses ID zero. Milestones are also available during the hunt.
+func (r *FestaRepository) ClaimPrize(player festaPlayer, claim festaClaim) error {
+	tx, err := r.db.BeginTxx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(`SELECT c.id FROM users u JOIN characters c ON c.user_id=u.id
+        WHERE c.id=$1 FOR UPDATE OF u,c`, player.charID); err != nil {
+		return err
+	}
+	f, err := readFestaProgress(tx, player)
+	if err != nil {
+		return err
+	}
+	if claim.kind == "main" {
+		if !f.canClaimMain() || claim.prizeID != 0 || claim.eventID != f.eventID || claim.guildID != f.guildID {
+			return sql.ErrNoRows
+		}
+	} else {
+		if !f.course || !f.registered || (!f.hunting && !f.rewarding) || f.personal == 0 || claim.prizeID == 0 {
+			return sql.ErrNoRows
+		}
+		souls := f.personal
+		if claim.kind == "guild" {
+			souls = f.total
+		}
+		var id uint32
+		err = tx.Get(&id, `SELECT p.id FROM festa_prizes p
+            WHERE p.id=$2 AND p.type=$3 AND p.souls_req<=$5
+            AND (p.tier=$4 OR EXISTS (
+                SELECT 1 FROM festa_prizes_accepted a JOIN festa_prizes prev ON prev.id=a.prize_id
+                WHERE a.character_id=$1 AND prev.type=p.type AND prev.souls_req=p.souls_req AND prev.tier=p.tier
+            ))
+            AND NOT `+festaPrizeAcceptedSQL+` FOR SHARE`,
+			player.charID, claim.prizeID, claim.kind, f.tier, souls)
+		if err != nil {
+			return err
+		}
+	}
+	if err = requireOneRow(tx.Exec("INSERT INTO festa_prizes_accepted(prize_id,character_id) VALUES ($1,$2)", claim.prizeID, player.charID)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListPrizes returns festa prizes of the given type with a claimed flag for the character.
 func (r *FestaRepository) ListPrizes(charID uint32, prizeType string) ([]Prize, error) {
 	var prizes []Prize
-	rows, err := r.db.Queryx(
-		`SELECT id, tier, souls_req, item_id, num_item, (SELECT count(*) FROM festa_prizes_accepted fpa WHERE fp.id = fpa.prize_id AND fpa.character_id = $1) AS claimed FROM festa_prizes fp WHERE type=$2`,
-		charID, prizeType,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var prize Prize
-		if err := rows.StructScan(&prize); err != nil {
-			continue
-		}
-		prizes = append(prizes, prize)
-	}
-	return prizes, nil
+	err := r.db.Select(&prizes, `SELECT id,tier,souls_req,item_id,num_item,
+        (`+festaPrizeAcceptedSQL+`)::int AS claimed
+        FROM festa_prizes p WHERE type=$2 ORDER BY id`, charID, prizeType)
+	return prizes, err
 }
-
-// ensure sql import is used
-var _ = sql.ErrNoRows

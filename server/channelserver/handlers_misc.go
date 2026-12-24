@@ -1,27 +1,17 @@
 package channelserver
 
 import (
+	"math/bits"
+
 	"erupe-ce/common/byteframe"
 	cfg "erupe-ce/config"
 	"erupe-ce/network/mhfpacket"
-	"math/bits"
-	"time"
 
 	"go.uber.org/zap"
 )
 
 func handleMsgMhfGetEtcPoints(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfGetEtcPoints)
-
-	dailyTime, err := s.server.charRepo.ReadTime(s.charID, "daily_time", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
-	if err != nil {
-		s.logger.Warn("Failed to read daily_time for etc points", zap.Error(err))
-	}
-	if TimeAdjusted().After(dailyTime) {
-		if err := s.server.charRepo.ResetDailyQuests(s.charID); err != nil {
-			s.logger.Error("Failed to reset daily quests", zap.Error(err))
-		}
-	}
 
 	bonusQuests, dailyQuests, promoPoints, err := s.server.charRepo.ReadEtcPoints(s.charID)
 	if err != nil {
@@ -38,25 +28,14 @@ func handleMsgMhfGetEtcPoints(s *Session, p mhfpacket.MHFPacket) {
 func handleMsgMhfUpdateEtcPoint(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfUpdateEtcPoint)
 
-	var column string
-	switch pkt.PointType {
-	case 0:
-		column = "bonus_quests"
-	case 1:
-		column = "daily_quests"
-	case 2:
-		column = "promo_points"
-	default:
-		doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
-		return
+	opts := s.server.erupeConfig.GameplayOptions
+	limit := opts.BonusQuestAllowance
+	if pkt.PointType == 1 {
+		limit = opts.DailyQuestAllowance
 	}
-
-	value, err := readCharacterInt(s, column)
-	if err == nil {
-		newVal := max(value+int(pkt.Delta), 0)
-		if err := s.server.charRepo.SaveInt(s.charID, column, newVal); err != nil {
-			s.logger.Error("Failed to update etc point", zap.Error(err))
-		}
+	if err := s.server.charRepo.AdjustEtcPoint(s.charID, pkt.PointType, pkt.Delta, limit); err != nil {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }

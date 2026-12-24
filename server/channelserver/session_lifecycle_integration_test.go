@@ -230,6 +230,7 @@ func TestSessionLifecycle_KoryoPointsPersistence(t *testing.T) {
 	}
 
 	t.Logf("Adding %d Koryo points", addPoints)
+	db.MustExec("UPDATE characters SET hr=999, gr=999 WHERE id=$1", charID)
 	handleMsgMhfAddKouryouPoint(session1, pkt)
 
 	// Verify points were added in session 1
@@ -294,6 +295,7 @@ func TestSessionLifecycle_MultipleDataTypesPersistence(t *testing.T) {
 		AckHandle:     4001,
 		KouryouPoints: koryoPoints,
 	}
+	db.MustExec("UPDATE characters SET hr=999, gr=999 WHERE id=$1", charID)
 	handleMsgMhfAddKouryouPoint(session1, addKoryoPkt)
 
 	// 3. Save Hunter Navi

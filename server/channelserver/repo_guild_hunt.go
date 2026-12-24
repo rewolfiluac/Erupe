@@ -16,7 +16,8 @@ type GuildKill struct {
 func (r *GuildRepository) GetPendingHunt(charID uint32) (*TreasureHunt, error) {
 	hunt := &TreasureHunt{}
 	err := r.db.QueryRowx(
-		`SELECT id, host_id, destination, level, start, hunt_data FROM guild_hunts WHERE host_id=$1 AND acquired=FALSE`,
+		`SELECT id, host_id, destination, level, start, hunt_data FROM guild_hunts WHERE host_id=$1 AND acquired=FALSE
+          AND EXISTS (SELECT 1 FROM guild_characters gc WHERE gc.character_id=$1 AND gc.guild_id=guild_hunts.guild_id)`,
 		charID).StructScan(hunt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -63,39 +64,74 @@ func (r *GuildRepository) CreateHunt(guildID, hostID, destination, level uint32,
 }
 
 // AcquireHunt marks a treasure hunt as acquired.
-func (r *GuildRepository) AcquireHunt(huntID uint32) error {
-	_, err := r.db.Exec(`UPDATE guild_hunts SET acquired=true WHERE id=$1`, huntID)
-	return err
+func (r *GuildRepository) AcquireHunt(huntID, charID uint32) error {
+	return requireOneRow(r.db.Exec(`
+		UPDATE guild_hunts h SET acquired=true
+		WHERE h.id=$1 AND h.host_id=$2 AND NOT h.acquired
+		  AND EXISTS (SELECT FROM guild_characters c WHERE c.guild_id=h.guild_id AND c.character_id=$2)`,
+		huntID, charID))
 }
 
-// RegisterHuntReport sets a character's active treasure hunt.
-func (r *GuildRepository) RegisterHuntReport(huntID, charID uint32) error {
-	_, err := r.db.Exec(`UPDATE guild_characters SET treasure_hunt=$1 WHERE character_id=$2`, huntID, charID)
-	return err
-}
+type HuntReportAction uint16
 
-// CollectHunt marks a hunt as collected and clears all characters' treasure_hunt references.
-func (r *GuildRepository) CollectHunt(huntID uint32) error {
-	if _, err := r.db.Exec(`UPDATE guild_hunts SET collected=true WHERE id=$1`, huntID); err != nil {
+const (
+	registerHunt HuntReportAction = iota
+	collectHunt
+	claimHunt
+)
+
+// OperateHuntReport serializes collection and per-member claims on the same hunt.
+func (r *GuildRepository) OperateHuntReport(huntID, charID uint32, action HuntReportAction, after time.Time) error {
+	if action == registerHunt && huntID == 0 {
+		return r.ClearTreasureHunt(charID)
+	}
+	tx, err := r.db.Beginx()
+	if err != nil {
 		return err
 	}
-	_, err := r.db.Exec(`UPDATE guild_characters SET treasure_hunt=NULL WHERE treasure_hunt=$1`, huntID)
-	return err
+	defer func() { _ = tx.Rollback() }()
+
+	var collected, selected bool
+	err = tx.QueryRow(`
+		SELECT h.collected, COALESCE(c.treasure_hunt=h.id, false)
+		FROM guild_hunts h JOIN guild_characters c ON h.guild_id=c.guild_id
+		WHERE h.id=$1 AND c.character_id=$2 AND h.level=2 AND h.acquired AND h.start>$3
+		FOR UPDATE OF h, c`, huntID, charID, after).Scan(&collected, &selected)
+	if err != nil {
+		return err
+	}
+	switch {
+	case action == registerHunt && !collected:
+		err = requireOneRow(tx.Exec(`UPDATE guild_characters SET treasure_hunt=$1 WHERE character_id=$2`, huntID, charID))
+	case action == collectHunt && selected && !collected:
+		if _, err = tx.Exec(`UPDATE guild_hunts SET collected=true WHERE id=$1`, huntID); err == nil {
+			_, err = tx.Exec(`UPDATE guild_characters SET treasure_hunt=NULL WHERE treasure_hunt=$1`, huntID)
+		}
+	case action == claimHunt && collected:
+		err = requireOneRow(tx.Exec(`
+			INSERT INTO guild_hunts_claimed(hunt_id,character_id)
+			SELECT $1,$2 WHERE NOT EXISTS (
+				SELECT FROM guild_hunts_claimed WHERE hunt_id=$1 AND character_id=$2
+			)`, huntID, charID))
+	default:
+		return errors.New("invalid treasure hunt transition")
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// ClaimHuntReward records that a character has claimed a treasure hunt reward.
-func (r *GuildRepository) ClaimHuntReward(huntID, charID uint32) error {
-	_, err := r.db.Exec(`INSERT INTO guild_hunts_claimed VALUES ($1, $2)`, huntID, charID)
-	return err
-}
+const unclaimedGuildKills = `
+	FROM kill_logs kl
+	JOIN guild_characters hunter ON hunter.character_id=kl.character_id
+	JOIN guild_characters claimant ON claimant.guild_id=hunter.guild_id
+	WHERE claimant.guild_id=$1 AND claimant.character_id=$2 AND kl.quantity>0
+	  AND kl.timestamp>=hunter.joined_at AND kl.timestamp>claimant.box_claimed AND kl.timestamp<=now()`
 
 // ListGuildKills returns kill log entries for guild members since the character's last box claim.
 func (r *GuildRepository) ListGuildKills(guildID, charID uint32) ([]*GuildKill, error) {
-	rows, err := r.db.Queryx(`SELECT kl.id, kl.monster FROM kill_logs kl
-		INNER JOIN guild_characters gc ON kl.character_id = gc.character_id
-		WHERE gc.guild_id=$1
-		AND kl.timestamp >= (SELECT box_claimed FROM guild_characters WHERE character_id=$2)
-	`, guildID, charID)
+	rows, err := r.db.Queryx("SELECT kl.id, kl.monster"+unclaimedGuildKills, guildID, charID)
 	if err != nil {
 		return nil, err
 	}
@@ -114,11 +150,7 @@ func (r *GuildRepository) ListGuildKills(guildID, charID uint32) ([]*GuildKill, 
 // CountGuildKills returns the count of kill log entries for guild members since the character's last box claim.
 func (r *GuildRepository) CountGuildKills(guildID, charID uint32) (int, error) {
 	var count int
-	err := r.db.QueryRow(`SELECT COUNT(*) FROM kill_logs kl
-		INNER JOIN guild_characters gc ON kl.character_id = gc.character_id
-		WHERE gc.guild_id=$1
-		AND kl.timestamp >= (SELECT box_claimed FROM guild_characters WHERE character_id=$2)
-	`, guildID, charID).Scan(&count)
+	err := r.db.QueryRow("SELECT COUNT(*)"+unclaimedGuildKills, guildID, charID).Scan(&count)
 	return count, err
 }
 

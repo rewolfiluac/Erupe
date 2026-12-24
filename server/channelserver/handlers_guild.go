@@ -1,10 +1,13 @@
 package channelserver
 
 import (
+	"database/sql"
+	"errors"
 	"sort"
 	"time"
 
 	"erupe-ce/common/byteframe"
+	"erupe-ce/common/mhfcourse"
 	"erupe-ce/common/mhfitem"
 	cfg "erupe-ce/config"
 
@@ -438,34 +441,39 @@ func monthlyTypeString(t uint8) string {
 	}
 }
 
+func hasMonthlyCourse(s *Session, kind string) bool {
+	switch kind {
+	case "monthly":
+		return true
+	case "monthly_hl":
+		return mhfcourse.CourseExists(2, s.courses)
+	case "monthly_ex":
+		return mhfcourse.CourseExists(3, s.courses)
+	default:
+		return false
+	}
+}
+
 func handleMsgMhfCheckMonthlyItem(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfCheckMonthlyItem)
-
-	typeStr := monthlyTypeString(pkt.Type)
-	if typeStr == "" {
-		doAckSimpleSucceed(s, pkt.AckHandle, []byte{0x00, 0x00, 0x00, 0x00})
-		return
+	kind := monthlyTypeString(pkt.Type)
+	if hasMonthlyCourse(s, kind) {
+		claimed, err := s.server.stampRepo.GetMonthlyClaimed(s.charID, kind)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && claimed.Before(TimeMonthStart())) {
+			doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
+			return
+		}
 	}
-
-	claimed, err := s.server.stampRepo.GetMonthlyClaimed(s.charID, typeStr)
-	if err != nil || claimed.Before(TimeMonthStart()) {
-		doAckSimpleSucceed(s, pkt.AckHandle, []byte{0x00, 0x00, 0x00, 0x00})
-		return
-	}
-
-	doAckSimpleSucceed(s, pkt.AckHandle, []byte{0x00, 0x00, 0x00, 0x01})
+	doAckSimpleSucceed(s, pkt.AckHandle, []byte{0, 0, 0, 1})
 }
 
 func handleMsgMhfAcquireMonthlyItem(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireMonthlyItem)
-
-	typeStr := monthlyTypeString(pkt.Unk0)
-	if typeStr != "" {
-		if err := s.server.stampRepo.SetMonthlyClaimed(s.charID, typeStr, TimeAdjusted()); err != nil {
-			s.logger.Error("Failed to set monthly item claimed", zap.Error(err))
-		}
+	kind := monthlyTypeString(pkt.Unk0)
+	if !hasMonthlyCourse(s, kind) || s.server.stampRepo.SetMonthlyClaimed(s.charID, kind, TimeAdjusted()) != nil {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
 	}
-
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
 

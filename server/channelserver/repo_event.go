@@ -2,6 +2,7 @@ package channelserver
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -43,23 +44,89 @@ func (r *EventRepository) InsertFeatureWeapon(startTime time.Time, features uint
 	return err
 }
 
-// GetLoginBoosts returns all login boost rows for a character, ordered by week_req.
-func (r *EventRepository) GetLoginBoosts(charID uint32) ([]loginBoost, error) {
-	var result []loginBoost
-	err := r.db.Select(&result, "SELECT week_req, expiration, reset FROM login_boost WHERE char_id=$1 ORDER BY week_req", charID)
-	return result, err
+func lockedBoosts(tx *sqlx.Tx, charID uint32) (time.Time, []loginBoost, error) {
+	var daily sql.NullTime
+	if err := tx.QueryRow("SELECT boost_time FROM characters WHERE id=$1 FOR UPDATE", charID).Scan(&daily); err != nil {
+		return time.Time{}, nil, err
+	}
+	if _, err := tx.Exec(`UPDATE login_boost SET expiration=$2,reset=$3
+    WHERE char_id=$1 AND reset>$3 AND reset<=$4 AND expiration<=$4`, charID, TimeWeekStart(), time.Time{}, TimeAdjusted()); err != nil {
+		return time.Time{}, nil, err
+	}
+	var boosts []loginBoost
+	if err := tx.Select(&boosts, "SELECT week_req,expiration,reset FROM login_boost WHERE char_id=$1 ORDER BY week_req", charID); err != nil {
+		return time.Time{}, nil, err
+	}
+	return daily.Time, boosts, nil
 }
 
-// InsertLoginBoost creates a new login boost entry.
-func (r *EventRepository) InsertLoginBoost(charID uint32, weekReq uint8, expiration, reset time.Time) error {
-	_, err := r.db.Exec(`INSERT INTO login_boost VALUES ($1, $2, $3, $4)`, charID, weekReq, expiration, reset)
-	return err
+func (r *EventRepository) GetLoginBoosts(charID uint32) ([]loginBoost, time.Time, error) {
+	tx, err := r.db.Beginx()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	daily, boosts, err := lockedBoosts(tx, charID)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if len(boosts) == 0 {
+		err = tx.Select(&boosts, `INSERT INTO login_boost (char_id,week_req,expiration,reset)
+   SELECT $1,week,$2,$3 FROM generate_series(1,5) AS week ORDER BY week
+   RETURNING week_req,expiration,reset`, charID, TimeWeekStart(), time.Time{})
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+	}
+	return boosts, daily, tx.Commit()
 }
 
-// UpdateLoginBoost updates expiration and reset for a login boost entry.
-func (r *EventRepository) UpdateLoginBoost(charID uint32, weekReq uint8, expiration, reset time.Time) error {
-	_, err := r.db.Exec(`UPDATE login_boost SET expiration=$1, reset=$2 WHERE char_id=$3 AND week_req=$4`, expiration, reset, charID, weekReq)
-	return err
+func (r *EventRepository) HasActiveLoginBoost(charID uint32, now time.Time) (bool, error) {
+	var active bool
+	err := r.db.Get(&active, `SELECT EXISTS (SELECT 1 FROM login_boost WHERE char_id=$1 AND reset>$2 AND expiration>$3)`, charID, time.Time{}, now)
+	return active, err
+}
+
+// ActivateBoost serializes both types on the character row. Week zero is the daily cafe boost.
+func (r *EventRepository) ActivateBoost(charID uint32, week uint8, duration time.Duration) (time.Time, error) {
+	tx, err := r.db.Beginx()
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	daily, boosts, err := lockedBoosts(tx, charID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	now := TimeAdjusted()
+	if daily.After(now) || duration <= 0 {
+		return time.Time{}, nil
+	}
+	ready := false
+	for _, b := range boosts {
+		current := b.status(now)
+		if !current.Reset.IsZero() && current.Expiration.After(now) {
+			return time.Time{}, nil
+		}
+		if current.WeekReq == week && current.Active && current.Reset.IsZero() {
+			ready = true
+		}
+	}
+	until := now.Add(duration)
+	if week == 0 {
+		if !daily.Add(-duration).Before(TimeMidnight()) {
+			return time.Time{}, nil
+		}
+		err = requireOneRow(tx.Exec("UPDATE characters SET boost_time=$1 WHERE id=$2", until, charID))
+	} else if ready {
+		err = requireOneRow(tx.Exec(`UPDATE login_boost SET expiration=$1, reset=$2 WHERE char_id=$3 AND week_req=$4`, until, TimeWeekNext(), charID, week))
+	} else {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return until, tx.Commit()
 }
 
 // GetEventQuests returns all event quest rows ordered by quest_id.

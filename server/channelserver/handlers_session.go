@@ -264,11 +264,13 @@ func logoutPlayer(s *Session) {
 		sessionTime = int(TimeAdjusted().Unix()) - int(s.sessionStart)
 		timePlayed += sessionTime
 
-		if mhfcourse.CourseExists(30, s.courses) {
+		if hasCafeCourse(s) || mhfcourse.CourseExists(9, s.courses) {
 			rpGained = timePlayed / rpAccrualCafe
 			timePlayed = timePlayed % rpAccrualCafe
-			if _, err := s.server.charRepo.AdjustInt(s.charID, "cafe_time", sessionTime); err != nil {
-				s.logger.Error("Failed to update cafe time", zap.Error(err))
+			if hasCafeCourse(s) {
+				if _, _, err := s.server.cafeRepo.Duration(s.charID, cafeSessionSeconds(s)); err != nil {
+					s.logger.Error("Failed to update cafe time", zap.Error(err))
+				}
 			}
 		} else {
 			rpGained = timePlayed / rpAccrualNormal

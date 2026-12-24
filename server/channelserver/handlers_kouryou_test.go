@@ -123,10 +123,9 @@ func TestHandleMsgMhfAddKouryouPoint_Error(t *testing.T) {
 
 	select {
 	case p := <-session.sendPackets:
-		_, _, ackData := parseAckBufData(t, p.data)
-		points := binary.BigEndian.Uint32(ackData[:4])
-		if points != 0 {
-			t.Errorf("response points = %d, want 0 on error", points)
+		_, code, _ := parseAckBufData(t, p.data)
+		if code == 0 {
+			t.Error("reported a failed credit as successful")
 		}
 	default:
 		t.Fatal("No response queued")

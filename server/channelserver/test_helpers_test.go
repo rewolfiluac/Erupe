@@ -51,6 +51,7 @@ func createMockServer() *Server {
 		// divaRepo and tournamentRepo defaults prevent nil-deref in handler tests
 		// that don't need specific repo behaviour. Tests that need controlled data override them.
 		divaRepo:       &mockDivaRepo{},
+		eventRepo:      &mockEventRepo{},
 		tournamentRepo: &mockTournamentRepo{},
 	}
 	s.i18n = getLangStrings(s)
@@ -79,7 +80,7 @@ func ensureAchievementService(s *Server) {
 
 // ensureGachaService wires the GachaService from the server's current repos.
 func ensureGachaService(s *Server) {
-	s.gachaService = NewGachaService(s.gachaRepo, s.userRepo, s.charRepo, s.logger, 100000)
+	s.gachaService = NewGachaService(s.gachaRepo)
 }
 
 // ensureTowerService wires the TowerService from the server's current repos.

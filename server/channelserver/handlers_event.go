@@ -131,89 +131,65 @@ type loginBoost struct {
 	Reset      time.Time `db:"reset"`
 }
 
+func (b loginBoost) status(now time.Time) loginBoost {
+	if !b.Reset.IsZero() {
+		b.Active = true
+		b.WeekCount = 0
+		return b
+	}
+	firstWeek := b.Expiration
+	weeks := (now.Unix()-firstWeek.Unix())/secsPerWeek + 1
+	if firstWeek.After(now) || firstWeek.IsZero() {
+		weeks = 0
+	}
+	b.WeekCount = uint8(min(weeks, int64(b.WeekReq)))
+	b.Active = b.WeekCount == b.WeekReq
+	return b
+}
+
 func handleMsgMhfGetKeepLoginBoostStatus(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfGetKeepLoginBoostStatus)
-
-	bf := byteframe.NewByteFrame()
-
-	loginBoosts, err := s.server.eventRepo.GetLoginBoosts(s.charID)
-	if err != nil || s.server.erupeConfig.GameplayOptions.DisableLoginBoost {
+	if s.server.erupeConfig.GameplayOptions.DisableLoginBoost {
 		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 35))
 		return
 	}
-	if len(loginBoosts) == 0 {
-		temp := TimeWeekStart()
-		loginBoosts = []loginBoost{
-			{WeekReq: 1, Expiration: temp},
-			{WeekReq: 2, Expiration: temp},
-			{WeekReq: 3, Expiration: temp},
-			{WeekReq: 4, Expiration: temp},
-			{WeekReq: 5, Expiration: temp},
-		}
-		for _, boost := range loginBoosts {
-			if err := s.server.eventRepo.InsertLoginBoost(s.charID, boost.WeekReq, boost.Expiration, time.Time{}); err != nil {
-				s.logger.Error("Failed to insert login boost", zap.Error(err))
-			}
-		}
+	boosts, daily, err := s.server.eventRepo.GetLoginBoosts(s.charID)
+	if err != nil || len(boosts) != 5 {
+		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 35))
+		return
 	}
-
-	for _, boost := range loginBoosts {
-		// Reset if next week
-		if !boost.Reset.IsZero() && boost.Reset.Before(TimeAdjusted()) {
-			boost.Expiration = TimeWeekStart()
-			boost.Reset = time.Time{}
-			if err := s.server.eventRepo.UpdateLoginBoost(s.charID, boost.WeekReq, boost.Expiration, boost.Reset); err != nil {
-				s.logger.Error("Failed to reset login boost", zap.Error(err))
-			}
-		}
-
-		boost.WeekCount = uint8((TimeAdjusted().Unix()-boost.Expiration.Unix())/secsPerWeek + 1)
-
-		if boost.WeekCount >= boost.WeekReq {
-			boost.Active = true
-			boost.WeekCount = boost.WeekReq
-		}
-
-		// Show reset timer on expired boosts
-		if boost.Reset.After(TimeAdjusted()) {
-			boost.Active = true
-			boost.WeekCount = 0
-		}
-
+	bf := byteframe.NewByteFrame()
+	now := TimeAdjusted()
+	for _, b := range boosts {
+		boost := b.status(now)
 		bf.WriteUint8(boost.WeekReq)
-		bf.WriteBool(boost.Active)
+		bf.WriteBool(boost.Active && !daily.After(now))
 		bf.WriteUint8(boost.WeekCount)
-		if !boost.Reset.IsZero() {
-			bf.WriteUint32(uint32(boost.Expiration.Unix()))
-		} else {
+		if boost.Reset.IsZero() {
 			bf.WriteUint32(0)
+		} else {
+			bf.WriteUint32(uint32(boost.Expiration.Unix()))
 		}
 	}
-
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 
 func handleMsgMhfUseKeepLoginBoost(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfUseKeepLoginBoost)
-	if s.server.erupeConfig.GameplayOptions.DisableLoginBoost {
+	durations := [...]time.Duration{0, 2, 4, 2, 3, 4}
+	week := pkt.BoostWeekUsed
+	if s.server.erupeConfig.GameplayOptions.DisableLoginBoost || week < 1 || int(week) >= len(durations) {
 		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 5))
 		return
 	}
-	var expiration time.Time
+	until, err := s.server.eventRepo.ActivateBoost(s.charID, week, durations[week]*time.Hour)
+	if err != nil || until.IsZero() {
+		doAckBufSucceed(s, pkt.AckHandle, make([]byte, 5))
+		return
+	}
 	bf := byteframe.NewByteFrame()
 	bf.WriteUint8(0)
-	switch pkt.BoostWeekUsed {
-	case 1, 3:
-		expiration = TimeAdjusted().Add(120 * time.Minute)
-	case 4:
-		expiration = TimeAdjusted().Add(180 * time.Minute)
-	case 2, 5:
-		expiration = TimeAdjusted().Add(240 * time.Minute)
-	}
-	bf.WriteUint32(uint32(expiration.Unix()))
-	if err := s.server.eventRepo.UpdateLoginBoost(s.charID, pkt.BoostWeekUsed, expiration, TimeWeekNext()); err != nil {
-		s.logger.Error("Failed to use login boost", zap.Error(err))
-	}
+	bf.WriteUint32(uint32(until.Unix()))
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 

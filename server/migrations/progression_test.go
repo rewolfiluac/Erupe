@@ -28,11 +28,11 @@ func TestProgressionRewardsFreshInstall(t *testing.T) {
 		Lines, Quantity int
 	}
 	want := []reward{
-		{"ＨＣへの招待状", 6, 0, 0, false, 1, 300},
-		{"HR5突破の褒賞品", 5, 0, 0, false, 27, 545},
-		{"【ＨＲ２用】特典武具強化素材", 2, 0, 0, true, 25, 2600},
-		{"【ＨＲ４用】特典武具強化素材", 4, 0, 0, true, 15, 2600},
-		{"【ＨＲ５用】特典武具強化素材", 5, 0, 0, true, 41, 6700},
+		{"ＨＣへの招待状", 998, 0, 0, false, 1, 300},
+		{"HR5突破の褒賞品", 299, 0, 0, false, 27, 545},
+		{"【ＨＲ２用】特典武具強化素材", 30, 0, 0, true, 25, 2600},
+		{"【ＨＲ４用】特典武具強化素材", 99, 0, 0, true, 15, 2600},
+		{"【ＨＲ５用】特典武具強化素材", 299, 0, 0, true, 41, 6700},
 		{"Ｇ級武器・防具を強化しよう！", 0, 1, 4, true, 7, 674},
 	}
 	var got []reward
@@ -53,6 +53,45 @@ func TestProgressionRewardsFreshInstall(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("reward %d = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+func TestProgressionSavedHRUpgrade(t *testing.T) {
+	db := testDB(t)
+	defer func() { _ = db.Close() }()
+	all, err := readMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureVersionTable(db); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range all {
+		if m.version <= 30 {
+			if err := applyMigration(db, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	db.MustExec(`
+		INSERT INTO users (id, username, password) VALUES (10, 'owner', 'test');
+		INSERT INTO characters (id, user_id) VALUES (11, 10);
+		INSERT INTO distributions_accepted (distribution_id, character_id, user_id)
+		    SELECT id, 11, 10 FROM distribution WHERE min_hr=2;
+		INSERT INTO distribution (type,event_name,character_id,min_hr)
+		    VALUES (1,'HR5突破の褒賞品',11,5), (1,'Custom',NULL,5);
+		UPDATE distribution SET min_hr=500 WHERE min_hr=6;`)
+	if _, err := Migrate(db, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	var ok bool
+	if err := db.Get(&ok, `
+		SELECT EXISTS (SELECT FROM distributions_accepted a JOIN distribution d
+		               ON d.id=a.distribution_id WHERE d.min_hr=30 AND a.user_id=10 AND a.character_id=11)
+		   AND (SELECT count(*) FROM distribution WHERE min_hr=299)=2
+		   AND (SELECT count(*) FROM distribution WHERE min_hr=5)=2
+		   AND EXISTS (SELECT FROM distribution WHERE min_hr=500)`); err != nil || !ok {
+		t.Fatalf("v30 upgrade lost history or changed a custom rank, err %v", err)
 	}
 }
 

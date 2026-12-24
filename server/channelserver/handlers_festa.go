@@ -28,49 +28,31 @@ func handleMsgMhfLoadMezfesData(s *Session, p mhfpacket.MHFPacket) {
 
 // Festa timing constants (all values in seconds)
 const (
+	festaIDSentinel     = uint32(0xDEADBEEF)
 	festaVotingDuration = 9000    // 150 min voting window
 	festaRewardDuration = 1240200 // ~14.35 days reward period
 	festaEventLifespan  = 2977200 // ~34.5 days total event window
 )
 
+func festaTimestamps(start uint32) []uint32 {
+	endHunt := start + 2*secsPerWeek
+	rewards := endHunt + festaVotingDuration
+	return []uint32{start, start + secsPerWeek, endHunt, rewards, rewards + festaRewardDuration}
+}
+
+func debugFestaStart(override uint32) uint32 {
+	return uint32(TimeMidnight().Unix()) - (override-1)*secsPerWeek
+}
+
 func generateFestaTimestamps(s *Session, start uint32, debug bool) []uint32 {
-	timestamps := make([]uint32, 5)
-	midnight := TimeMidnight()
-	if debug && start <= 3 {
-		midnight := uint32(midnight.Unix())
-		switch start {
-		case 1:
-			timestamps[0] = midnight
-			timestamps[1] = timestamps[0] + secsPerWeek
-			timestamps[2] = timestamps[1] + secsPerWeek
-			timestamps[3] = timestamps[2] + festaVotingDuration
-			timestamps[4] = timestamps[3] + festaRewardDuration
-		case 2:
-			timestamps[0] = midnight - secsPerWeek
-			timestamps[1] = midnight
-			timestamps[2] = timestamps[1] + secsPerWeek
-			timestamps[3] = timestamps[2] + festaVotingDuration
-			timestamps[4] = timestamps[3] + festaRewardDuration
-		case 3:
-			timestamps[0] = midnight - 2*secsPerWeek
-			timestamps[1] = midnight - secsPerWeek
-			timestamps[2] = midnight
-			timestamps[3] = timestamps[2] + festaVotingDuration
-			timestamps[4] = timestamps[3] + festaRewardDuration
-		}
-		return timestamps
+	if debug && start >= 1 && start <= 3 {
+		return festaTimestamps(debugFestaStart(start))
 	}
-	var err error
-	start, err = s.server.festaService.EnsureActiveEvent(start, TimeAdjusted(), midnight.Add(24*time.Hour))
+	start, err := s.server.festaService.EnsureActiveEvent(start, TimeAdjusted(), TimeMidnight().Add(24*time.Hour))
 	if err != nil {
 		s.logger.Error("Failed to ensure active festa event", zap.Error(err))
 	}
-	timestamps[0] = start
-	timestamps[1] = timestamps[0] + secsPerWeek
-	timestamps[2] = timestamps[1] + secsPerWeek
-	timestamps[3] = timestamps[2] + festaVotingDuration
-	timestamps[4] = timestamps[3] + festaRewardDuration
-	return timestamps
+	return festaTimestamps(start)
 }
 
 // FestaTrial represents a festa trial/challenge entry.
@@ -101,7 +83,6 @@ func handleMsgMhfInfoFesta(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfInfoFesta)
 	bf := byteframe.NewByteFrame()
 
-	const festaIDSentinel = uint32(0xDEADBEEF)
 	id, start := festaIDSentinel, uint32(0)
 	events, err := s.server.festaRepo.GetFestaEvents()
 	if err != nil {
@@ -290,66 +271,42 @@ func handleMsgMhfInfoFesta(s *Session, p mhfpacket.MHFPacket) {
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 
-// state festa (U)ser
+func (s *Session) festaPlayer() festaPlayer {
+	config := s.server.erupeConfig
+	return festaPlayer{charID: s.charID, override: config.DebugOptions.FestaOverride, defaultCourses: config.DefaultCourses, mode: config.RealClientMode}
+}
+
 func handleMsgMhfStateFestaU(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfStateFestaU)
-	guild, err := s.server.guildRepo.GetByCharID(s.charID)
-	applicant := false
-	if guild != nil {
-		var appErr error
-		applicant, appErr = s.server.guildRepo.HasApplication(guild.ID, s.charID)
-		if appErr != nil {
-			s.logger.Warn("Failed to check guild application status", zap.Error(appErr))
-		}
-	}
-	if err != nil || guild == nil || applicant {
+	status, err := s.server.festaRepo.Progress(s.festaPlayer())
+	if err != nil {
 		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
-	souls, err := s.server.festaRepo.GetCharSouls(s.charID)
-	if err != nil {
-		s.logger.Error("Failed to get festa user souls", zap.Error(err))
-	}
-	claimed := s.server.festaRepo.HasClaimedMainPrize(s.charID)
 	bf := byteframe.NewByteFrame()
-	bf.WriteUint32(souls)
-	if !claimed {
-		bf.WriteBool(true)
-		bf.WriteBool(false)
-	} else {
-		bf.WriteBool(false)
-		bf.WriteBool(true)
-	}
+	bf.WriteUint32(status.personal)
+	bf.WriteBool(status.canClaimMain())
+	bf.WriteBool(status.claimed)
 	doAckBufSucceed(s, pkt.AckHandle, bf.Data())
 }
 
-// state festa (G)uild
 func handleMsgMhfStateFestaG(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfStateFestaG)
-	guild, err := s.server.guildRepo.GetByCharID(s.charID)
-	applicant := false
-	if guild != nil {
-		var appErr error
-		applicant, appErr = s.server.guildRepo.HasApplication(guild.ID, s.charID)
-		if appErr != nil {
-			s.logger.Warn("Failed to check guild application status", zap.Error(appErr))
-		}
-	}
+	status, err := s.server.festaRepo.Progress(s.festaPlayer())
 	resp := byteframe.NewByteFrame()
-	if err != nil || guild == nil || applicant {
+	if err != nil {
 		resp.WriteUint32(0)
 		resp.WriteInt32(0)
 		resp.WriteInt32(-1)
 		resp.WriteInt32(0)
 		resp.WriteInt32(0)
-		doAckBufSucceed(s, pkt.AckHandle, resp.Data())
-		return
+	} else {
+		resp.WriteUint32(status.total)
+		resp.WriteInt32(1)
+		resp.WriteInt32(1)
+		resp.WriteInt32(1)
+		resp.WriteInt32(1)
 	}
-	resp.WriteUint32(guild.Souls)
-	resp.WriteInt32(1) // unk
-	resp.WriteInt32(1) // unk, rank?
-	resp.WriteInt32(1) // unk
-	resp.WriteInt32(1) // unk
 	doAckBufSucceed(s, pkt.AckHandle, resp.Data())
 }
 
@@ -399,8 +356,9 @@ func handleMsgMhfVoteFesta(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfEntryFesta(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfEntryFesta)
-	guild, err := s.server.guildRepo.GetByCharID(s.charID)
-	if err != nil || guild == nil {
+	status, err := s.server.festaRepo.Progress(s.festaPlayer())
+	if err != nil || !status.enrolling || !status.course || !status.officer || status.registered ||
+		pkt.FestaID != status.eventID || pkt.GuildID != status.guildID {
 		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
 		return
 	}
@@ -409,8 +367,9 @@ func handleMsgMhfEntryFesta(s *Session, p mhfpacket.MHFPacket) {
 	if team == 1 {
 		teamName = "red"
 	}
-	if err := s.server.festaRepo.RegisterGuild(guild.ID, teamName); err != nil {
-		s.logger.Error("Failed to register guild for festa", zap.Error(err))
+	if err := s.server.festaRepo.RegisterGuild(status.guildID, teamName); err != nil {
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
 	bf := byteframe.NewByteFrame()
 	bf.WriteUint32(team)
@@ -419,34 +378,41 @@ func handleMsgMhfEntryFesta(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfChargeFesta(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfChargeFesta)
-	if err := s.server.festaService.SubmitSouls(s.charID, pkt.GuildID, pkt.Souls); err != nil {
-		s.logger.Error("Failed to submit festa souls", zap.Error(err))
+	status, err := s.server.festaRepo.Progress(s.festaPlayer())
+	var total uint32
+	for _, n := range pkt.Souls {
+		total += uint32(n)
+	}
+	if err != nil || !status.hunting || !status.course || !status.registered || total > 500 ||
+		pkt.FestaID != status.eventID || pkt.GuildID != status.guildID ||
+		s.server.festaService.SubmitSouls(s.charID, status.guildID, pkt.Souls) != nil {
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
 
 func handleMsgMhfAcquireFesta(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireFesta)
-	if err := s.server.festaRepo.ClaimPrize(0, s.charID); err != nil {
-		s.logger.Error("Failed to accept festa prize", zap.Error(err))
-	}
-	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
+	claimFesta(s, pkt.AckHandle, festaClaim{kind: "main", eventID: pkt.FestaID, guildID: pkt.GuildID})
 }
 
 func handleMsgMhfAcquireFestaPersonalPrize(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireFestaPersonalPrize)
-	if err := s.server.festaRepo.ClaimPrize(pkt.PrizeID, s.charID); err != nil {
-		s.logger.Error("Failed to accept festa personal prize", zap.Error(err))
-	}
-	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
+	claimFesta(s, pkt.AckHandle, festaClaim{kind: "personal", prizeID: pkt.PrizeID})
 }
 
 func handleMsgMhfAcquireFestaIntermediatePrize(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireFestaIntermediatePrize)
-	if err := s.server.festaRepo.ClaimPrize(pkt.PrizeID, s.charID); err != nil {
-		s.logger.Error("Failed to accept festa intermediate prize", zap.Error(err))
+	claimFesta(s, pkt.AckHandle, festaClaim{kind: "guild", prizeID: pkt.PrizeID})
+}
+
+func claimFesta(s *Session, ack uint32, claim festaClaim) {
+	if err := s.server.festaRepo.ClaimPrize(s.festaPlayer(), claim); err != nil {
+		doAckSimpleFail(s, ack, make([]byte, 4))
+		return
 	}
-	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
+	doAckSimpleSucceed(s, ack, make([]byte, 4))
 }
 
 // Prize represents a festa prize entry.

@@ -132,6 +132,7 @@ func TestSaveLoad_MonsterKillCounter(t *testing.T) {
 		KouryouPoints: addPoints,
 	}
 
+	db.MustExec("UPDATE characters SET hr=999, gr=999 WHERE id=$1", charID)
 	handleMsgMhfAddKouryouPoint(s, pkt)
 
 	// Verify points were added
@@ -480,6 +481,7 @@ func TestSaveLoad_CompleteSaveLoadCycle(t *testing.T) {
 		AckHandle:     1111,
 		KouryouPoints: koryoPoints,
 	}
+	db.MustExec("UPDATE characters SET hr=999, gr=999 WHERE id=$1", charID)
 	handleMsgMhfAddKouryouPoint(s, addPkt)
 
 	// 3. Save main savedata

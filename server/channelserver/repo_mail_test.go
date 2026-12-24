@@ -201,7 +201,7 @@ func TestRepoMailMarkItemReceived(t *testing.T) {
 		t.Fatalf("Setup query failed: %v", err)
 	}
 
-	if err := repo.MarkItemReceived(mailID); err != nil {
+	if err := repo.MarkItemReceived(mailID, recipientID); err != nil {
 		t.Fatalf("MarkItemReceived failed: %v", err)
 	}
 

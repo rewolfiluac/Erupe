@@ -2,8 +2,52 @@ package channelserver
 
 import (
 	"context"
+	"database/sql"
 	"time"
+
+	"github.com/jmoiron/sqlx"
 )
+
+type guildRPPool uint8
+
+const (
+	rankPool guildRPPool = iota
+	eventPool
+	roomPool
+)
+
+type guildDonation struct {
+	guildID      uint32
+	pool         guildRPPool
+	amount       uint16
+	previousSave []byte
+}
+
+func (d *guildDonation) apply(tx *sqlx.Tx, charID uint32) error {
+	var id uint32
+	err := tx.Get(&id, `SELECT c.id FROM characters c JOIN guild_characters gc ON gc.character_id=c.id
+        JOIN guilds g ON gc.guild_id=g.id
+        WHERE c.id=$1 AND gc.guild_id=$2 AND c.savedata=$3 AND NOT c.deleted
+        FOR UPDATE OF c,g,gc`, charID, d.guildID, d.previousSave)
+	if err != nil {
+		return err
+	}
+	switch d.pool {
+	case rankPool:
+		return requireOneRow(tx.Exec("UPDATE guilds SET rank_rp=rank_rp+$1 WHERE id=$2", d.amount, d.guildID))
+	case eventPool:
+		if err := requireOneRow(tx.Exec("UPDATE guild_characters SET rp_today=rp_today+$1 WHERE character_id=$2 AND guild_id=$3", d.amount, charID, d.guildID)); err != nil {
+			return err
+		}
+		return requireOneRow(tx.Exec("UPDATE guilds SET event_rp=event_rp+$1 WHERE id=$2", d.amount, d.guildID))
+	case roomPool:
+		return requireOneRow(tx.Exec(`UPDATE guilds SET room_rp=(room_rp+$1)%30,
+            room_expiry=CASE WHEN room_rp+$1=30 THEN $3 ELSE room_expiry END
+            WHERE id=$2 AND room_rp+$1<=30`, d.amount, d.guildID, TimeAdjusted().Add(7*24*time.Hour)))
+	default:
+		return sql.ErrNoRows
+	}
+}
 
 // AddMemberDailyRP adds RP to a member's daily total.
 func (r *GuildRepository) AddMemberDailyRP(charID uint32, amount uint16) error {
@@ -12,9 +56,13 @@ func (r *GuildRepository) AddMemberDailyRP(charID uint32, amount uint16) error {
 }
 
 // ExchangeEventRP subtracts RP from a guild's event pool and returns the new balance.
-func (r *GuildRepository) ExchangeEventRP(guildID uint32, amount uint16) (uint32, error) {
+func (r *GuildRepository) ExchangeEventRP(guildID, charID uint32, amount uint16) (uint32, error) {
 	var balance uint32
-	err := r.db.QueryRow(`UPDATE guilds SET event_rp=event_rp-$1 WHERE id=$2 RETURNING event_rp`, amount, guildID).Scan(&balance)
+	err := r.db.QueryRow(`
+		UPDATE guilds SET event_rp=event_rp-$1
+		WHERE id=$2 AND event_rp>=$1 AND $1>0
+		  AND EXISTS (SELECT FROM guild_characters WHERE guild_id=$2 AND character_id=$3)
+		RETURNING event_rp`, amount, guildID, charID).Scan(&balance)
 	return balance, err
 }
 

@@ -1,7 +1,9 @@
 package channelserver
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -198,15 +200,18 @@ func (r *DivaRepository) getPrizesByType(prizeType string) ([]DivaPrize, error) 
 func (r *DivaRepository) GetCharacterInterceptionPoints(characterID uint32) (map[string]int, error) {
 	var raw []byte
 	err := r.db.QueryRow(
-		"SELECT interception_points FROM guild_characters WHERE char_id=$1",
+		"SELECT interception_points FROM guild_characters WHERE character_id=$1",
 		characterID).Scan(&raw)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return map[string]int{}, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	result := make(map[string]int)
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &result); err != nil {
-			return map[string]int{}, nil
+			return nil, err
 		}
 	}
 	return result, nil
@@ -214,13 +219,12 @@ func (r *DivaRepository) GetCharacterInterceptionPoints(characterID uint32) (map
 
 // AddInterceptionPoints increments the interception points for a quest file ID in guild_characters.
 func (r *DivaRepository) AddInterceptionPoints(characterID uint32, questFileID int, points int) error {
-	_, err := r.db.Exec(`
+	return requireOneRow(r.db.Exec(`
 		UPDATE guild_characters
 		SET interception_points = interception_points || jsonb_build_object(
 			$2::text,
-			COALESCE((interception_points->>$2::text)::int, 0) + $3
+			COALESCE((interception_points->>$2::text)::int, 0) + $3::int
 		)
-		WHERE char_id=$1`,
-		characterID, questFileID, points)
-	return err
+		WHERE character_id=$1`,
+		characterID, questFileID, points))
 }

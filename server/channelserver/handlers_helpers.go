@@ -112,7 +112,21 @@ func updateRights(s *Session) {
 	if err != nil {
 		rightsInt = 2
 	}
+	wasCafe := hasCafeCourse(s)
+	elapsed := cafeSessionSeconds(s)
 	s.courses, rightsInt = mhfcourse.GetCourseStruct(rightsInt, s.server.erupeConfig.DefaultCourses)
+	if cafe := hasCafeCourse(s); wasCafe != cafe {
+		if cafe {
+			s.cafeStart = TimeAdjusted().Unix()
+		} else {
+			if elapsed > 0 {
+				if _, _, err := s.server.cafeRepo.Duration(s.charID, elapsed); err != nil {
+					s.logger.Error("Failed to save cafe time on course change", zap.Error(err))
+				}
+			}
+			s.cafeStart = 0
+		}
+	}
 	update := &mhfpacket.MsgSysUpdateRight{
 		ClientRespAckHandle: 0,
 		Bitfield:            rightsInt,

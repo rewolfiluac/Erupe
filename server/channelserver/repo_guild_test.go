@@ -360,7 +360,7 @@ func TestSetRecruiting(t *testing.T) {
 }
 
 func TestRPOperations(t *testing.T) {
-	repo, db, guildID, _ := setupGuildRepo(t)
+	repo, db, guildID, charID := setupGuildRepo(t)
 
 	// AddRankRP
 	if err := repo.AddRankRP(guildID, 100); err != nil {
@@ -380,7 +380,7 @@ func TestRPOperations(t *testing.T) {
 	}
 
 	// ExchangeEventRP
-	balance, err := repo.ExchangeEventRP(guildID, 20)
+	balance, err := repo.ExchangeEventRP(guildID, charID, 20)
 	if err != nil {
 		t.Fatalf("ExchangeEventRP failed: %v", err)
 	}
@@ -1207,7 +1207,7 @@ func TestAcquireHunt(t *testing.T) {
 	}
 	hunt, _ := repo.GetPendingHunt(charID)
 
-	if err := repo.AcquireHunt(hunt.HuntID); err != nil {
+	if err := repo.AcquireHunt(hunt.HuntID, charID); err != nil {
 		t.Fatalf("AcquireHunt failed: %v", err)
 	}
 
@@ -1235,7 +1235,7 @@ func TestListGuildHunts(t *testing.T) {
 		t.Fatalf("CreateHunt failed: %v", err)
 	}
 	hunt, _ := repo.GetPendingHunt(charID)
-	if err := repo.AcquireHunt(hunt.HuntID); err != nil {
+	if err := repo.AcquireHunt(hunt.HuntID, charID); err != nil {
 		t.Fatalf("AcquireHunt failed: %v", err)
 	}
 
@@ -1264,7 +1264,10 @@ func TestRegisterHuntReport(t *testing.T) {
 	}
 	hunt, _ := repo.GetPendingHunt(charID)
 
-	if err := repo.RegisterHuntReport(hunt.HuntID, charID); err != nil {
+	if err := repo.AcquireHunt(hunt.HuntID, charID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.OperateHuntReport(hunt.HuntID, charID, registerHunt, time.Time{}); err != nil {
 		t.Fatalf("RegisterHuntReport failed: %v", err)
 	}
 
@@ -1284,11 +1287,14 @@ func TestCollectHunt(t *testing.T) {
 		t.Fatalf("CreateHunt failed: %v", err)
 	}
 	hunt, _ := repo.GetPendingHunt(charID)
-	if err := repo.RegisterHuntReport(hunt.HuntID, charID); err != nil {
+	if err := repo.AcquireHunt(hunt.HuntID, charID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.OperateHuntReport(hunt.HuntID, charID, registerHunt, time.Time{}); err != nil {
 		t.Fatalf("RegisterHuntReport failed: %v", err)
 	}
 
-	if err := repo.CollectHunt(hunt.HuntID); err != nil {
+	if err := repo.OperateHuntReport(hunt.HuntID, charID, collectHunt, time.Time{}); err != nil {
 		t.Fatalf("CollectHunt failed: %v", err)
 	}
 
@@ -1319,7 +1325,15 @@ func TestClaimHuntReward(t *testing.T) {
 	}
 	hunt, _ := repo.GetPendingHunt(charID)
 
-	if err := repo.ClaimHuntReward(hunt.HuntID, charID); err != nil {
+	if err := repo.AcquireHunt(hunt.HuntID, charID); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []HuntReportAction{registerHunt, collectHunt} {
+		if err := repo.OperateHuntReport(hunt.HuntID, charID, action, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.OperateHuntReport(hunt.HuntID, charID, claimHunt, time.Time{}); err != nil {
 		t.Fatalf("ClaimHuntReward failed: %v", err)
 	}
 
@@ -1398,7 +1412,10 @@ func TestListMealsEmpty(t *testing.T) {
 func TestClaimHuntBox(t *testing.T) {
 	repo, db, _, charID := setupGuildRepo(t)
 
-	claimedAt := time.Now().UTC().Truncate(time.Second)
+	if err := repo.InsertKillLog(charID, 42, 1, TimeAdjusted()); err != nil {
+		t.Fatal(err)
+	}
+	claimedAt := TimeAdjusted().Round(time.Microsecond)
 	if err := repo.ClaimHuntBox(charID, claimedAt); err != nil {
 		t.Fatalf("ClaimHuntBox failed: %v", err)
 	}
@@ -1417,9 +1434,7 @@ func TestListAndCountGuildKills(t *testing.T) {
 
 	// Set box_claimed to the past so kills after it are visible
 	past := time.Now().Add(-1 * time.Hour).UTC().Truncate(time.Second)
-	if err := repo.ClaimHuntBox(charID, past); err != nil {
-		t.Fatalf("ClaimHuntBox failed: %v", err)
-	}
+	db.MustExec("UPDATE guild_characters SET box_claimed=$1 WHERE character_id=$2", past, charID)
 
 	// Insert kill logs for this character
 	if _, err := db.Exec("INSERT INTO kill_logs (character_id, monster, quantity, timestamp) VALUES ($1, 100, 1, NOW())", charID); err != nil {
@@ -1449,9 +1464,8 @@ func TestListAndCountGuildKills(t *testing.T) {
 func TestListGuildKillsEmpty(t *testing.T) {
 	repo, _, guildID, charID := setupGuildRepo(t)
 
-	// Set box_claimed to now — no kills after it
-	if err := repo.ClaimHuntBox(charID, time.Now().UTC()); err != nil {
-		t.Fatalf("ClaimHuntBox failed: %v", err)
+	if err := repo.ClaimHuntBox(charID, time.Now().UTC()); err == nil {
+		t.Fatal("claimed a box without any kills")
 	}
 
 	kills, err := repo.ListGuildKills(guildID, charID)

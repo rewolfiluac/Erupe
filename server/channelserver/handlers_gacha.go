@@ -68,54 +68,35 @@ func handleMsgMhfGetGachaPoint(s *Session, p mhfpacket.MHFPacket) {
 
 func handleMsgMhfUseGachaPoint(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfUseGachaPoint)
-	if pkt.TrialCoins > 0 {
-		if err := s.server.userRepo.DeductTrialCoins(s.userID, pkt.TrialCoins); err != nil {
-			s.logger.Error("Failed to deduct gacha trial coins", zap.Error(err))
-		}
-	}
-	if pkt.PremiumCoins > 0 {
-		if err := s.server.userRepo.DeductPremiumCoins(s.userID, pkt.PremiumCoins); err != nil {
-			s.logger.Error("Failed to deduct gacha premium coins", zap.Error(err))
-		}
+	if err := s.server.userRepo.SpendGachaCoins(s.userID, pkt.TrialCoins, pkt.PremiumCoins); err != nil {
+		doAckSimpleFail(s, pkt.AckHandle, nil)
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
 
 func handleMsgMhfReceiveGachaItem(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfReceiveGachaItem)
-	data, err := s.server.charRepo.LoadColumnWithDefault(s.charID, "gacha_items", []byte{0x00})
-	if err != nil || len(data) == 0 {
-		// The client requires at least one byte (the item count) or it
-		// treats the response as malformed and crashes (see #175).
-		data = []byte{0x00}
+	queue, err := s.server.charRepo.LoadColumn(s.charID, "gacha_items")
+	if err != nil || len(queue) == 0 || queue[0] == 0 || !validGachaQueue(queue) {
+		// The client requires the count byte even for an empty result (#175).
+		doAckBufSucceed(s, pkt.AckHandle, []byte{0})
+		return
 	}
-
-	// Handle overflow: the client can only display 36 items (36 * 5 + 1 count byte = 181 bytes).
-	// If there are more, send the first 36 and keep the rest for next time.
-	isOverflow := len(data) > 181 && data[0] > 36
-	if isOverflow {
-		resp := byteframe.NewByteFrame()
-		resp.WriteUint8(36)
-		resp.WriteBytes(data[1:181])
-		doAckBufSucceed(s, pkt.AckHandle, resp.Data())
-	} else {
-		doAckBufSucceed(s, pkt.AckHandle, data)
-	}
-
+	const pageSize = 36
+	n := min(queue[0], byte(pageSize))
+	end := 1 + int(n)*gachaItemSize
 	if !pkt.Freeze {
-		if isOverflow {
-			update := byteframe.NewByteFrame()
-			update.WriteUint8(uint8(len(data[181:]) / 5))
-			update.WriteBytes(data[181:])
-			if err := s.server.charRepo.SaveColumn(s.charID, "gacha_items", update.Data()); err != nil {
-				s.logger.Error("Failed to update gacha items overflow", zap.Error(err))
-			}
-		} else {
-			if err := s.server.charRepo.SaveColumn(s.charID, "gacha_items", nil); err != nil {
-				s.logger.Error("Failed to clear gacha items", zap.Error(err))
-			}
+		var rest []byte
+		if queue[0] > n {
+			rest = append([]byte{queue[0] - n}, queue[end:]...)
+		}
+		if err := s.server.charRepo.ConsumeGachaItems(s.charID, queue, rest); err != nil {
+			doAckBufSucceed(s, pkt.AckHandle, []byte{0})
+			return
 		}
 	}
+	doAckBufSucceed(s, pkt.AckHandle, append([]byte{n}, queue[1:end]...))
 }
 
 func handleMsgMhfPlayNormalGacha(s *Session, p mhfpacket.MHFPacket) {

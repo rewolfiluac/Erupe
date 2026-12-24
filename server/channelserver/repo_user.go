@@ -28,23 +28,15 @@ func (r *UserRepository) GetGachaPoints(userID uint32) (fp, premium, trial uint3
 	return
 }
 
-// GetTrialCoins returns the user's trial gacha coin balance.
-func (r *UserRepository) GetTrialCoins(userID uint32) (uint16, error) {
-	var balance uint16
-	err := r.db.QueryRow(`SELECT COALESCE(gacha_trial, 0) FROM users WHERE id=$1`, userID).Scan(&balance)
-	return balance, err
+func (r *UserRepository) SpendGachaCoins(userID, trial, premium uint32) error {
+	return spendGachaCoins(r.db, userID, trial, premium)
 }
 
-// DeductTrialCoins subtracts the given amount from the user's trial gacha coins.
-func (r *UserRepository) DeductTrialCoins(userID uint32, amount uint32) error {
-	_, err := r.db.Exec(`UPDATE users SET gacha_trial=gacha_trial-$1 WHERE id=$2`, amount, userID)
-	return err
-}
-
-// DeductPremiumCoins subtracts the given amount from the user's premium gacha coins.
-func (r *UserRepository) DeductPremiumCoins(userID uint32, amount uint32) error {
-	_, err := r.db.Exec(`UPDATE users SET gacha_premium=gacha_premium-$1 WHERE id=$2`, amount, userID)
-	return err
+func spendGachaCoins(db sqlx.Execer, userID, trial, premium uint32) error {
+	return requireOneRow(db.Exec(`UPDATE users
+       SET gacha_trial=COALESCE(gacha_trial,0)-$1, gacha_premium=COALESCE(gacha_premium,0)-$2
+       WHERE id=$3 AND ($1=0 OR gacha_trial>=$1) AND ($2=0 OR gacha_premium>=$2)`,
+		trial, premium, userID))
 }
 
 // AddPremiumCoins adds the given amount to the user's premium gacha coins.
@@ -59,12 +51,6 @@ func (r *UserRepository) AddTrialCoins(userID uint32, amount uint32) error {
 	return err
 }
 
-// DeductFrontierPoints subtracts the given amount from the user's frontier points.
-func (r *UserRepository) DeductFrontierPoints(userID uint32, amount uint32) error {
-	_, err := r.db.Exec(`UPDATE users SET frontier_points=frontier_points-$1 WHERE id=$2`, amount, userID)
-	return err
-}
-
 // AddFrontierPoints adds the given amount to the user's frontier points.
 func (r *UserRepository) AddFrontierPoints(userID uint32, amount uint32) error {
 	_, err := r.db.Exec(`UPDATE users SET frontier_points=frontier_points+$1 WHERE id=$2`, amount, userID)
@@ -75,7 +61,7 @@ func (r *UserRepository) AddFrontierPoints(userID uint32, amount uint32) error {
 func (r *UserRepository) AdjustFrontierPointsDeduct(userID uint32, amount int) (uint32, error) {
 	var balance uint32
 	err := r.db.QueryRow(
-		`UPDATE users SET frontier_points=frontier_points::int - $1 WHERE id=$2 RETURNING frontier_points`,
+		`UPDATE users SET frontier_points=frontier_points::int - $1 WHERE id=$2 AND $1::integer>0 AND frontier_points>=$1 RETURNING frontier_points`,
 		amount, userID,
 	).Scan(&balance)
 	return balance, err
@@ -89,15 +75,6 @@ func (r *UserRepository) AdjustFrontierPointsCredit(userID uint32, amount int) (
 		amount, userID,
 	).Scan(&balance)
 	return balance, err
-}
-
-// AddFrontierPointsFromGacha awards frontier points from a gacha entry's defined value.
-func (r *UserRepository) AddFrontierPointsFromGacha(userID uint32, gachaID uint32, entryType uint8) error {
-	_, err := r.db.Exec(
-		`UPDATE users SET frontier_points=frontier_points+(SELECT frontier_points FROM gacha_entries WHERE gacha_id = $1 AND entry_type = $2) WHERE id=$3`,
-		gachaID, entryType, userID,
-	)
-	return err
 }
 
 // Rights/Permissions methods

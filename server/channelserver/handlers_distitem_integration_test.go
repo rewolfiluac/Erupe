@@ -2,6 +2,8 @@ package channelserver
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -9,6 +11,7 @@ import (
 	"erupe-ce/common/mhfitem"
 	cfg "erupe-ce/config"
 	"erupe-ce/network/mhfpacket"
+	"erupe-ce/server/channelserver/compression/nullcomp"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -76,6 +79,84 @@ func giftEquipment(t *testing.T, s *Session) []mhfitem.MHFEquipment {
 	return equipment
 }
 
+func saveProgressionRank(t *testing.T, s *Session, hr uint16, grp uint32) {
+	t.Helper()
+	save := make([]byte, 150000)
+	copy(save[88:], "TestPlayer")
+	ptr := getPointers(cfg.ZZ)
+	binary.LittleEndian.PutUint16(save[ptr[pHR]:], hr)
+	binary.LittleEndian.PutUint32(save[ptr[pGRP]:], grp)
+	payload, err := nullcomp.Compress(save)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handleMsgMhfSavedata(s, &mhfpacket.MsgMhfSavedata{SaveType: 2, RawDataPayload: payload})
+	if !rewardAck(t, s) {
+		t.Fatal("save failed")
+	}
+}
+
+func TestProgressionZZSavedRanks(t *testing.T) {
+	db := setupProgressionDB(t)
+	required := map[string]int{
+		"【ＨＲ２用】特典武具強化素材": 2,
+		"【ＨＲ４用】特典武具強化素材": 4,
+		"【ＨＲ５用】特典武具強化素材": 5,
+		"HR5突破の褒賞品":      5,
+		"ＨＣへの招待状":        6,
+	}
+	for i, raw := range []uint16{1, 30, 50, 99, 299, 998, 999} {
+		rank := i + 1
+		t.Run(fmt.Sprintf("HR%d", rank), func(t *testing.T) {
+			user := CreateTestUser(t, db, t.Name())
+			s := progressionSession(db, user, CreateTestCharacter(t, db, user, "TestPlayer"))
+			saveProgressionRank(t, s, raw, 0)
+			rewards, err := s.server.distRepo.List(s.charID, 1)
+			if err != nil || len(rewards) != 6 {
+				t.Fatalf("rewards = %d, err %v", len(rewards), err)
+			}
+			for _, reward := range rewards {
+				requiredRank, ok := required[reward.EventName]
+				want := ok && rank >= requiredRank
+				claimReward(s, reward.ID)
+				if got := rewardAck(t, s); got != want {
+					t.Errorf("HR%d (stored %d) %s accepted=%t, want %t", rank, raw, reward.EventName, got, want)
+				}
+			}
+			if got, want := len(giftItems(t, s)), []int{0, 25, 25, 40, 98, 99, 99}[i]; got != want {
+				t.Errorf("gift stacks = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestProgressionResetGR(t *testing.T) {
+	db := setupProgressionDB(t)
+	user := CreateTestUser(t, db, "gr-reset")
+	s := progressionSession(db, user, CreateTestCharacter(t, db, user, "TestPlayer"))
+	db.MustExec("UPDATE users SET rights=4 WHERE id=$1", user)
+	saveProgressionRank(t, s, 999, 500)
+	saveProgressionRank(t, s, 99, 0)
+	var gr int
+	if err := db.Get(&gr, "SELECT gr FROM characters WHERE id=$1", s.charID); err != nil || gr != 0 {
+		t.Fatalf("GR after rank reset = %d, err %v", gr, err)
+	}
+	db.MustExec("UPDATE characters SET gr=2 WHERE id=$1", s.charID)
+	var id uint32
+	if err := db.Get(&id, "SELECT id FROM distribution WHERE min_gr=1"); err != nil {
+		t.Fatal(err)
+	}
+	claimReward(s, id)
+	if rewardAck(t, s) || len(giftItems(t, s)) != 0 {
+		t.Fatal("GR1 reward granted after replacing G rank save with HR4")
+	}
+	saveProgressionRank(t, s, 999, 0)
+	claimReward(s, id)
+	if !rewardAck(t, s) || len(giftItems(t, s)) != 7 {
+		t.Fatal("GR1 reward missing at GRP 0 with Hunter Life")
+	}
+}
+
 func TestProgressionClaimRanksAndScope(t *testing.T) {
 	db := setupProgressionDB(t)
 	user := CreateTestUser(t, db, "hunter")
@@ -101,9 +182,9 @@ func TestProgressionClaimRanksAndScope(t *testing.T) {
 			t.Fatalf("%s: char %d claim success = %t, want %t", name, s.charID, got, success)
 		}
 	}
-	db.MustExec("UPDATE characters SET hr=4")
+	db.MustExec("UPDATE characters SET hr=99")
 	check(s, hr5, false)
-	db.MustExec("UPDATE characters SET hr=5")
+	db.MustExec("UPDATE characters SET hr=299")
 	check(s, hr5, true)
 	check(s, hr5, false)
 	check(s, hr6, false)
@@ -119,7 +200,7 @@ func TestProgressionClaimRanksAndScope(t *testing.T) {
 			t.Fatalf("HR5 equipment %d = %+v", i, equip)
 		}
 	}
-	db.MustExec("UPDATE characters SET hr=6")
+	db.MustExec("UPDATE characters SET hr=998")
 	handleMsgMhfApplyDistItem(s, &mhfpacket.MsgMhfApplyDistItem{
 		AckHandle: 125, DistributionType: 1, DistributionID: ids[hr6],
 	})
@@ -183,9 +264,9 @@ func TestProgressionConcurrentClaim(t *testing.T) {
 	user := CreateTestUser(t, db, "siblings")
 	first := CreateTestCharacter(t, db, user, "One")
 	second := CreateTestCharacter(t, db, user, "Two")
-	db.MustExec("UPDATE characters SET hr=2")
+	db.MustExec("UPDATE characters SET hr=30")
 	var id uint32
-	if err := db.Get(&id, "SELECT id FROM distribution WHERE min_hr=2"); err != nil {
+	if err := db.Get(&id, "SELECT id FROM distribution WHERE min_hr=30"); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -221,7 +302,7 @@ func TestProgressionClaimRollbackAndRetry(t *testing.T) {
 	db := setupProgressionDB(t)
 	user := CreateTestUser(t, db, "retry")
 	s := progressionSession(db, user, CreateTestCharacter(t, db, user, "Retry"))
-	db.MustExec("UPDATE characters SET hr=5")
+	db.MustExec("UPDATE characters SET hr=299")
 	var id uint32
 	if err := db.Get(&id, "SELECT id FROM distribution WHERE event_name='HR5突破の褒賞品'"); err != nil {
 		t.Fatal(err)

@@ -5,14 +5,7 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"go.uber.org/zap"
 )
-
-func newTestGachaService(gr GachaRepo, ur UserRepo, cr CharacterRepo) *GachaService {
-	logger, _ := zap.NewDevelopment()
-	return NewGachaService(gr, ur, cr, logger, 100000)
-}
 
 func TestGachaService_PlayNormalGacha(t *testing.T) {
 	tests := []struct {
@@ -61,8 +54,7 @@ func TestGachaService_PlayNormalGacha(t *testing.T) {
 				rewardPoolErr: tt.poolErr,
 				entryItems:    tt.items,
 			}
-			cr := newMockCharacterRepo()
-			svc := newTestGachaService(gr, &mockUserRepoGacha{}, cr)
+			svc := NewGachaService(gr)
 
 			result, err := svc.PlayNormalGacha(1, 1, 1, 0)
 			if tt.wantErr {
@@ -78,7 +70,7 @@ func TestGachaService_PlayNormalGacha(t *testing.T) {
 				t.Errorf("Rewards count = %d, want %d", len(result.Rewards), tt.wantCount)
 			}
 			// Verify items were saved
-			if tt.wantCount > 0 && cr.columns["gacha_items"] == nil {
+			if tt.wantCount > 0 && gr.pending == nil {
 				t.Error("Expected gacha items to be saved")
 			}
 		})
@@ -137,8 +129,7 @@ func TestGachaService_PlayStepupGacha(t *testing.T) {
 				entryItems:      tt.items,
 				guaranteedItems: tt.guaranteed,
 			}
-			cr := newMockCharacterRepo()
-			svc := newTestGachaService(gr, &mockUserRepoGacha{}, cr)
+			svc := NewGachaService(gr)
 
 			result, err := svc.PlayStepupGacha(1, 1, 1, 0)
 			if tt.wantErr {
@@ -176,8 +167,7 @@ func TestGachaService_PlayBoxGacha(t *testing.T) {
 			10: {{ItemType: 1, ItemID: 800, Quantity: 1}},
 		},
 	}
-	cr := newMockCharacterRepo()
-	svc := newTestGachaService(gr, &mockUserRepoGacha{}, cr)
+	svc := NewGachaService(gr)
 
 	result, err := svc.PlayBoxGacha(1, 1, 1, 0)
 	if err != nil {
@@ -196,13 +186,12 @@ func TestGachaService_GetStepupStatus(t *testing.T) {
 	midday := time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)
 
 	tests := []struct {
-		name        string
-		step        uint8
-		createdAt   time.Time
-		stepupErr   error
-		hasEntry    bool
-		wantStep    uint8
-		wantDeleted bool
+		name      string
+		step      uint8
+		createdAt time.Time
+		stepupErr error
+		hasEntry  bool
+		wantStep  uint8
 	}{
 		{
 			name:      "no rows",
@@ -210,27 +199,24 @@ func TestGachaService_GetStepupStatus(t *testing.T) {
 			wantStep:  0,
 		},
 		{
-			name:        "fresh with entry",
-			step:        2,
-			createdAt:   now, // after midday
-			hasEntry:    true,
-			wantStep:    2,
-			wantDeleted: false,
+			name:      "fresh with entry",
+			step:      2,
+			createdAt: now, // after midday
+			hasEntry:  true,
+			wantStep:  2,
 		},
 		{
-			name:        "stale (before midday)",
-			step:        3,
-			createdAt:   midday.Add(-1 * time.Hour), // before midday boundary
-			wantStep:    0,
-			wantDeleted: true,
+			name:      "stale (before midday)",
+			step:      3,
+			createdAt: midday.Add(-1 * time.Hour), // before midday boundary
+			wantStep:  0,
 		},
 		{
-			name:        "fresh but no entry type",
-			step:        2,
-			createdAt:   now,
-			hasEntry:    false,
-			wantStep:    0,
-			wantDeleted: true,
+			name:      "fresh but no entry type",
+			step:      2,
+			createdAt: now,
+			hasEntry:  false,
+			wantStep:  0,
 		},
 	}
 
@@ -242,7 +228,7 @@ func TestGachaService_GetStepupStatus(t *testing.T) {
 				stepupErr:    tt.stepupErr,
 				hasEntryType: tt.hasEntry,
 			}
-			svc := newTestGachaService(gr, &mockUserRepoGacha{}, newMockCharacterRepo())
+			svc := NewGachaService(gr)
 
 			status, err := svc.GetStepupStatus(1, 1, now)
 			if err != nil {
@@ -251,8 +237,8 @@ func TestGachaService_GetStepupStatus(t *testing.T) {
 			if status.Step != tt.wantStep {
 				t.Errorf("Step = %d, want %d", status.Step, tt.wantStep)
 			}
-			if gr.deletedStepup != tt.wantDeleted {
-				t.Errorf("deletedStepup = %v, want %v", gr.deletedStepup, tt.wantDeleted)
+			if gr.deletedStepup {
+				t.Error("reading step status must not modify progress")
 			}
 		})
 	}
@@ -262,7 +248,7 @@ func TestGachaService_GetBoxInfo(t *testing.T) {
 	gr := &mockGachaRepo{
 		boxEntryIDs: []uint32{10, 20, 30},
 	}
-	svc := newTestGachaService(gr, &mockUserRepoGacha{}, newMockCharacterRepo())
+	svc := NewGachaService(gr)
 
 	ids, err := svc.GetBoxInfo(1, 1)
 	if err != nil {
@@ -275,7 +261,7 @@ func TestGachaService_GetBoxInfo(t *testing.T) {
 
 func TestGachaService_ResetBox(t *testing.T) {
 	gr := &mockGachaRepo{}
-	svc := newTestGachaService(gr, &mockUserRepoGacha{}, newMockCharacterRepo())
+	svc := NewGachaService(gr)
 
 	err := svc.ResetBox(1, 1)
 	if err != nil {
@@ -284,43 +270,4 @@ func TestGachaService_ResetBox(t *testing.T) {
 	if !gr.deletedBox {
 		t.Error("Expected box entries to be deleted")
 	}
-}
-
-func TestGachaService_Transact_NetcafeCoins(t *testing.T) {
-	cr := newMockCharacterRepo()
-	cr.ints["netcafe_points"] = 5000
-	gr := &mockGachaRepo{
-		txItemType:   17,
-		txItemNumber: 100,
-		txRolls:      1,
-	}
-	svc := newTestGachaService(gr, &mockUserRepoGacha{}, cr)
-
-	rolls, err := svc.transact(1, 1, 1, 0)
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	if rolls != 1 {
-		t.Errorf("Rolls = %d, want 1", rolls)
-	}
-	// Netcafe points should have been reduced
-	if cr.ints["netcafe_points"] != 4900 {
-		t.Errorf("Netcafe points = %d, want 4900", cr.ints["netcafe_points"])
-	}
-}
-
-func TestGachaService_SpendGachaCoin_TrialFirst(t *testing.T) {
-	ur := &mockUserRepoGacha{trialCoins: 100}
-	svc := newTestGachaService(&mockGachaRepo{}, ur, newMockCharacterRepo())
-
-	svc.spendGachaCoin(1, 50)
-	// Should have used trial coins, not premium
-}
-
-func TestGachaService_SpendGachaCoin_PremiumFallback(t *testing.T) {
-	ur := &mockUserRepoGacha{trialCoins: 10}
-	svc := newTestGachaService(&mockGachaRepo{}, ur, newMockCharacterRepo())
-
-	svc.spendGachaCoin(1, 50)
-	// Should have used premium coins since trial < quantity
 }

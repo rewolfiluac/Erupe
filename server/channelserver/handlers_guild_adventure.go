@@ -65,7 +65,9 @@ func handleMsgMhfRegistGuildAdventure(s *Session, p mhfpacket.MHFPacket) {
 func handleMsgMhfAcquireGuildAdventure(s *Session, p mhfpacket.MHFPacket) {
 	pkt := p.(*mhfpacket.MsgMhfAcquireGuildAdventure)
 	if err := s.server.guildRepo.CollectAdventure(pkt.ID, s.charID); err != nil {
-		s.logger.Error("Failed to collect adventure", zap.Error(err))
+		s.logger.Warn("Failed to collect adventure", zap.Error(err))
+		doAckSimpleFail(s, pkt.AckHandle, make([]byte, 4))
+		return
 	}
 	doAckSimpleSucceed(s, pkt.AckHandle, make([]byte, 4))
 }
